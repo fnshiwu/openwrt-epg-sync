@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v15.2.3
-优化项:
-  - 路径参数全面由 Shell 环境变量接管，消除硬编码分裂隐患
-  - 修正流式解析内存表述为更严谨的“极低内存占用”
+EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.2.4 (全量修复版)
 """
 
 import os
@@ -11,8 +9,11 @@ import sys
 import re
 import io
 import json
+import html
 import copy
 import gzip
+import zlib
+import time
 from xml.sax.saxutils import escape
 from datetime import datetime, timedelta
 from xml.etree import ElementTree as ET
@@ -47,7 +48,8 @@ DEFAULT_CHANNELS = {
     ]
 }
 
-TITLE_CLEAN_REGEX = re.compile(r'-?\d{4}-\d+\(?|-?\d{4,8}\(?')
+# 增强版：可剔除 -20260827、-2026-08、(1)、（12）等常见集数与日期后缀
+TITLE_CLEAN_REGEX = re.compile(r'-?\d{4}-\d+\(?|-?\d{4,8}\(?|[\(（]\d+[\)）]')
 SUFFIX_CLEAN_REGEX = re.compile(r'(?i)\s*4K|\s*HD|高清|超清|SDR|HDR|[\s\-_\[\]()（）]')
 CCTV_CLEAN_REGEX = re.compile(r'^CCTV-?(\d{1,2})(\+|PLUS|＋)?', re.IGNORECASE)
 GARBAGE_KWS = re.compile(r'片头|片尾|包装|广告|垫片|导视|台呼|测试|无节目|收台|串联')
@@ -55,17 +57,12 @@ GARBAGE_TITLES = frozenset({"111", "222", "333", "无", "暂无节目", "节目�
 _SHORT_KWS = frozenset({"新闻", "天气", "快讯", "简讯", "13点", "13:", "13："})
 _LONG_KWS = frozenset({"电影", "剧场", "影院"})
 
-_NON_DIGIT_TRANS = str.maketrans('', '', ''.join(chr(i) for i in range(256) if not chr(i).isdigit()))
+# 只保留数字字符，用于从 EPG 时间字符串中提取 YYYYMMDDHHMMSS
+_NON_DIGIT_TRANS = str.maketrans('', '', ''.join(chr(i) for i in range(128) if not chr(i).isdigit()))
 # =======================================================================
 
-
 def log(msg: str) -> None:
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
-
-
-def strip_ns(tag: str) -> str:
-    return tag.split('}', 1)[-1]
-
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
 def load_config():
     config = {"channels": copy.deepcopy(DEFAULT_CHANNELS)}
@@ -144,9 +141,20 @@ def parse_epg_time(time_str: str):
             pass
     return dt
 
+def unescape_completely(text: str) -> str:
+    """彻底反转义字符串，消除多重/二次转义残余 (例如 &amp;apos; -> &apos; -> ')"""
+    if not text:
+        return ""
+    for _ in range(10):
+        if '&' not in text or ';' not in text:
+            break
+        unescaped = html.unescape(text)
+        if unescaped == text:
+            break
+        text = unescaped
+    return text
 
 def get_repaired_xml_stream(file_path: str):
-    """安全的尾部修复：读取有效内容到内存流，绝不修改源文件。"""
     if str(file_path).lower().endswith('.gz'):
         log(f"[INFO] 启用内存流式解压: {os.path.basename(file_path)}")
         return gzip.open(file_path, 'rb')
@@ -183,8 +191,7 @@ def get_repaired_xml_stream(file_path: str):
 
     return io.BytesIO(b"<tv></tv>")
 
-
-def process_source_file(filename: str, valid_dates_int: set, config: dict):
+def process_source_file(filename: str, valid_dates_int: set, config: dict, needed_ch: frozenset):
     path = os.path.join(WORKDIR, filename)
     if not os.path.exists(path):
         return {}
@@ -202,7 +209,6 @@ def process_source_file(filename: str, valid_dates_int: set, config: dict):
         return {}
 
     stream = get_repaired_xml_stream(path)
-    needed_ch = frozenset(config["channels"]["needed"])
 
     is_a = (filename == FILE_A)
     is_b = (filename == BASE_SOURCE)
@@ -211,18 +217,20 @@ def process_source_file(filename: str, valid_dates_int: set, config: dict):
     pool = {}
     count_pr, valid_pr = 0, 0
 
-    # ========== 极低内存占用的单遍流式解析 ==========
+    # iterparse 流式解析：每处理完一个元素立即调用 clear()，释放该元素及其子节点内存。
+    # 标准库 xml.etree.ElementTree 的 iterparse 会保留根引用，但 clear() 后空 Element 对象
+    # 引用开销极小，足以应对 200MB+ XML；无需也不可使用 lxml 专属的 getparent()。
     try:
         for event, elem in ET.iterparse(stream, events=('end',)):
-            tag = strip_ns(elem.tag)
+            tag = elem.tag.split('}')[-1]
 
             if tag == 'channel':
                 ch_id = elem.get('id', '').strip()
                 if ch_id:
                     disp = ch_id
                     for child in elem:
-                        if strip_ns(child.tag) == 'display-name' and child.text:
-                            disp = child.text.strip()
+                        if child.tag.split('}')[-1] == 'display-name' and child.text:
+                            disp = unescape_completely(child.text.strip())
                             break
                     local_map[ch_id] = disp
                 elem.clear()
@@ -234,17 +242,27 @@ def process_source_file(filename: str, valid_dates_int: set, config: dict):
                 clean_id = clean_suffix(real_name)
 
                 if clean_id in needed_ch:
-                    dt_start = parse_epg_time(elem.get('start', ''))
-                    if dt_start:
-                        prog_date_int = dt_start.year * 10000 + dt_start.month * 100 + dt_start.day
-                        if prog_date_int in valid_dates_int:
+                    start_raw = elem.get('start', '').strip()
+                    date_prefix = start_raw[:8]
+                    if date_prefix.isdigit() and int(date_prefix) in valid_dates_int:
+                        dt_start = parse_epg_time(start_raw)
+                        if dt_start:
                             title = ''
                             for child in elem:
-                                if strip_ns(child.tag) == 'title' and child.text:
+                                if child.tag.split('}')[-1] == 'title' and child.text:
                                     title = child.text.strip()
                                     break
 
+                            # 1. 彻底解除二次/多重 HTML 转义
+                            title = unescape_completely(title)
+
+                            # 2. 剥离集数、日期、数字后缀
                             title = TITLE_CLEAN_REGEX.sub('', title).strip()
+
+                            # 3. 安全清理：仅当右括号数量多于左括号（存在孤立右括号）时，剥离末尾残留括号
+                            if (title.count(')') > title.count('(')) or (title.count('）') > title.count('（')):
+                                title = re.sub(r'[\)）]+$', '', title).strip()
+
                             if title and title not in GARBAGE_TITLES and not GARBAGE_KWS.search(title):
                                 prio = 1 if is_b else (2 if is_a else 3)
                                 pool.setdefault(clean_id, []).append({
@@ -256,18 +274,15 @@ def process_source_file(filename: str, valid_dates_int: set, config: dict):
                                 valid_pr += 1
                 elem.clear()
 
-    except ET.ParseError as e:
-        log(f"[ERROR] XML 解析失败 [{filename}]: {e}")
-        return {}
+    except (ET.ParseError, EOFError, zlib.error) as e:
+        log(f"[WARN] XML/Gzip 数据流中断或损坏 [{filename}]: {e}，保留已读取的 {valid_pr} 条有效节目")
     except Exception as e:
         log(f"[ERROR] 处理异常 [{filename}]: {e}")
-        return {}
     finally:
         stream.close()
 
-    log(f"[INFO] {filename} 解析完成 | 频道映射:{len(local_map)} 原始节目:{count_pr} 有效节目:{valid_pr}")
+    log(f"[INFO] {filename} 解析完毕 | 映射频道: {len(local_map)} | 读取节目: {count_pr} | 窗口保留: {valid_pr}")
     return pool
-
 
 def merge_pools(pools: list):
     if not pools:
@@ -280,27 +295,19 @@ def merge_pools(pools: list):
 
     result = {}
     for ch_id, progs in merged.items():
-        if not progs:
-            result[ch_id] = []
-            continue
-
         by_date = {}
         for p in progs:
-            by_date.setdefault(p["start"].strftime("%Y%m%d"), []).append(p)
+            by_date.setdefault(p["start"].date(), []).append(p)
 
         filtered = []
         for day_progs in by_date.values():
             has_b = any(p["prio"] == 1 for p in day_progs)
-
-            if has_b:
-                target = [p for p in day_progs if p["prio"] == 1]
-            else:
-                min_prio = min(p["prio"] for p in day_progs)
-                target = [p for p in day_progs if p["prio"] == min_prio]
+            target_prio = 1 if has_b else min(p["prio"] for p in day_progs)
+            target = [p for p in day_progs if p["prio"] == target_prio]
 
             seen = set()
             for p in target:
-                key = (p["start"].strftime("%Y%m%d%H%M%S"), p["title"])
+                key = (p["start"], p["title"])
                 if key not in seen:
                     seen.add(key)
                     filtered.append(p)
@@ -310,15 +317,14 @@ def merge_pools(pools: list):
 
     return result
 
-
-def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, needed_channels: list):
+def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, needed_count: int):
     ch_count = len(merged)
     real_prog_count = 0
     total_prog_count = 0
     base_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
     tmp_path = target_path + ".tmp"
 
-    safety_threshold = max(SAFETY_PROGRAMME_THRESHOLD, len(needed_channels) * 2)
+    safety_threshold = max(SAFETY_PROGRAMME_THRESHOLD, needed_count * 2)
 
     try:
         target_dir = os.path.dirname(target_path)
@@ -329,7 +335,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
         with open(tmp_path, 'w', encoding='utf-8', buffering=8192) as f:
             f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-            f.write('<tv generator-info-name="EPG-Combiner v15.2.3" source-info-name="Multi-Source Fusion">\n')
+            f.write('<tv generator-info-name="EPG-Combiner v16.2.4" source-info-name="Multi-Source Fusion">\n')
 
             for ch_id in sorted_ch:
                 safe_ch = escape(ch_id, entities={'"': "&quot;"})
@@ -343,12 +349,17 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
                 if not progs:
                     for offset in (0, 1):
-                        total_prog_count += 1
-                        day_start = base_start + timedelta(days=offset)
-                        day_stop = day_start.replace(hour=23, minute=59, second=59)
-                        f.write(f'  <programme start="{day_start.strftime("%Y%m%d%H%M%S +0800")}" '
-                                f'stop="{day_stop.strftime("%Y%m%d%H%M%S +0800")}" channel="{safe_ch}">\n')
-                        f.write('    <title lang="zh">精彩节目</title>\n  </programme>\n')
+                        day_base = base_start + timedelta(days=offset)
+                        for h_start in (0, 6, 12, 18):
+                            total_prog_count += 1
+                            seg_start = day_base.replace(hour=h_start, minute=0, second=0)
+                            if h_start == 18:
+                                seg_stop = day_base.replace(hour=23, minute=59, second=59)
+                            else:
+                                seg_stop = day_base.replace(hour=h_start + 6, minute=0, second=0)
+                            f.write(f'  <programme start="{seg_start.strftime("%Y%m%d%H%M%S +0800")}" '
+                                    f'stop="{seg_stop.strftime("%Y%m%d%H%M%S +0800")}" channel="{safe_ch}">\n')
+                            f.write('    <title lang="zh">精彩节目</title>\n  </programme>\n')
                     continue
 
                 n = len(progs)
@@ -389,13 +400,15 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
             os.fsync(f.fileno())
 
         if real_prog_count < safety_threshold:
-            log(f"[SECURITY] 熔断保护：真实节目 {real_prog_count} 低于动态阈值 {safety_threshold}，拒绝写入并清理碎片")
+            log(f"[SECURITY] 触发熔断：真实节目 {real_prog_count} 低于动态阈值 {safety_threshold}，拒绝覆盖本地文件")
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
             return False
 
         os.replace(tmp_path, target_path)
-        log(f"[INFO] 输出成功: {target_path} ({ch_count}频道, 真实节目:{real_prog_count}, 总节点:{total_prog_count})")
+        file_mb = os.path.getsize(target_path) / (1024 * 1024)
+        log(f"[INFO] 原子写入完成: {target_path} ({file_mb:.2f} MB)")
+        log(f"[STAT] {ch_count} 个频道 | 真实节目: {real_prog_count} | 写入总节点(含占位): {total_prog_count}")
         return True
 
     except Exception as e:
@@ -404,13 +417,13 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
             os.remove(tmp_path)
         return False
 
-
 def main():
-    log("EPG 洗涤程序启动 (v15.2.3 无人值守推荐版)")
+    start_time = time.time()
+    log("EPG 净化与融合引擎启动 (v16.2.4 完全修复版)")
 
     now_dt = datetime.now()
-    if now_dt.year < 2025 or now_dt.year > 2030:
-        log(f"[FATAL] 系统时间异常: {now_dt}，拒绝执行以防止日期过滤错误")
+    if now_dt.year < 2020 or now_dt.year > 2099:
+        log(f"[FATAL] 系统时间异常 ({now_dt})，拒绝执行以防止日期过滤错误！请检查 NTP 状态。")
         return 1
 
     config = load_config()
@@ -421,10 +434,11 @@ def main():
         int((now_dt + timedelta(days=1)).strftime("%Y%m%d"))
     }
 
+    needed_ch = frozenset(needed_channels)
     sources = [BASE_SOURCE, "epg_c.xml", FILE_A]
     pools = []
     for src in sources:
-        pool = process_source_file(src, valid_dates_int, config)
+        pool = process_source_file(src, valid_dates_int, config, needed_ch)
         if pool:
             pools.append(pool)
 
@@ -435,12 +449,14 @@ def main():
         merged[ch] = []
 
     if missing_channels:
-        log(f"[INFO] {len(missing_channels)} 个频道无有效节目，将生成默认占位")
+        log(f"[INFO] 探测到 {len(missing_channels)} 个频道无有效节目，将在写入时生成“精彩节目”兜底占位")
 
-    if write_xml_atomic_stream(merged, now_dt, TARGET_EPG_PATH, needed_channels):
-        return 0
-    return 1
-
+    success = write_xml_atomic_stream(merged, now_dt, TARGET_EPG_PATH, len(needed_channels))
+    
+    elapsed = time.time() - start_time
+    log(f"任务结束 ｜ 总耗时: {elapsed:.2f} 秒 ｜ 状态: {'成功' if success else '中断拦截'}")
+    
+    return 0 if success else 1
 
 if __name__ == "__main__":
     sys.exit(main())
