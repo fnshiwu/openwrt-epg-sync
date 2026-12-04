@@ -1,6 +1,6 @@
 # openwrt-epg-sync
 
-一个专为 OpenWrt 系统设计的 IPTV EPG（电子节目指南）自动同步与更新工具。  
+一个专为 OpenWrt / ImmortalWrt 设计的 IPTV EPG（电子节目指南）自动同步与更新工具。
 *An automated EPG (Electronic Program Guide) synchronization tool designed for OpenWrt.*
 
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
@@ -10,113 +10,143 @@
 
 ## 📌 项目简介 | Overview
 
-**openwrt-epg-sync** 旨在解决 OpenWrt 路由环境中 IPTV / Live TV 系统的 EPG 节目单同步问题。通过轻量级脚本，自动抓取、解析并更新最新的 EPG 数据，确保家庭网内电视或播放终端能够获取实时节目信息。
+解决 OpenWrt 路由环境中 IPTV / Live TV 的 EPG 节目单同步问题：自动抓取多个 EPG 数据源，清洗、融合、按频道 ID 对齐后写入目标 XMLTV 文件，并通知播放服务（如 rtp2httpd）重新加载。
 
-> **openwrt-epg-sync** is a lightweight utility designed to fetch, parse, and update IPTV EPG data automatically on OpenWrt routers.
+自 2026-12 起，项目由原先的两层脚本升级为**三层主动控制架构**：
+
+```
+crontab（每 2 小时）
+    └─ epgctl.py doctor          ← 控制层：观测产出、维护状态、按需决策
+         └─ update_epg_only.sh   ← 调度层：下载 3 个数据源、磁盘/依赖预检、超时看门狗
+              └─ clean_epg_only.py ← 业务层：多源融合净化、熔断、原子写入
+                   └─ /mnt/sda1/epg_mini.xml  +  SIGHUP rtp2httpd
+```
+
+> 控制层只做决策，不接管发布流程；即使 `epgctl.py` 出错，原有下载/融合流程仍可独立工作。
+
+版本：`epgctl.py` v0.5 · `update_epg_only.sh` v8.4.2 · `clean_epg_only.py` v16.4.1
+完整演进见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
 ## ✨ 功能特性 | Features
 
-* 🚀 **轻量高效**：专为路由嵌入式环境优化，资源占用极低。
-* ⏰ **定时同步**：支持配合 OpenWrt `crontab` 实现无感后台自动更新。
-* 🛠️ **易于集成**：可轻松对接 xTeVe、Threadfin、IPTV Checker 等前端或播放器。
-* 🧹 **自动清理**：内置过期日志与缓存清理逻辑，防止占用闪存空间。
+- 🚀 **轻量高效**：面向路由嵌入式环境优化，资源占用低。
+- ⏰ **数据驱动调度**：按"剩余小时数"决定是否同步，而非机械按时钟；产出异常时自动自愈。
+- 🧹 **自动清理**：日志轮转（默认 2000 行）、临时目录清理、磁盘空间预检。
+- 🛡️ **只增不减、全程降级**：新增限制默认只告警不阻断，并保留一键回滚开关。
+- 🔍 **可观测**：`epgctl.py status` 一条命令查看余量、节目数、覆盖率、基线。
+- 🧩 **易集成**：输出标准 XMLTV，可对接 Jellyfin / xTeVe / Threadfin 等。
 
 ---
 
 ## 🧱 系统要求 | Requirements
 
-* **OpenWrt** 19.07 或更高版本
-* `curl` 或 `wget`（带有 SSL 支持）
-* `bash` / `sh` 脚本执行环境
-* `cron`（用于定时任务）
+- OpenWrt 19.07 或更高版本（含 ImmortalWrt）
+- `curl` 或 `wget`（带 SSL 支持）
+- `python3`（建议 `python3-3.11` 全套）
+- `bash` / `sh`、`cron`
+- **`coreutils-stat`**（必需）：BusyBox 默认无 `stat`，缺失会导致脚本误报"目标文件未发生变化"
+- `coreutils-timeout`（可选）：为 Python 解析提供超时保护，避免 cron 下卡死
+
+```bash
+opkg update
+opkg install coreutils-stat coreutils-timeout
+```
 
 ---
 
 ## 🚀 安装方法 | Installation
 
-可以通过 SSH 登录到 OpenWrt 终端，执行以下命令进行安装：
-
 ```bash
-# 切换到临时目录
 cd /tmp
-
-# 下载项目源码
 git clone https://github.com/fnshiwu/openwrt-epg-sync.git
-
-# 进入目录并赋予执行权限
-cd openwrt-epg-sync
-chmod +x *.sh
-
+mkdir -p /root/iptv
+cp openwrt-epg-sync/{epgctl.py,update_epg_only.sh,clean_epg_only.py,channels.json} /root/iptv/
+chmod +x /root/iptv/*.py /root/iptv/*.sh
 ```
+
+目标输出路径默认为 `/mnt/sda1/epg_mini.xml`（可由环境变量 `TARGET_EPG_PATH` 覆盖）。
 
 ---
 
-## ⚙️ 配置说明 | Configuration
+## ⚙️ 目录结构 | Layout
 
-主要配置文件位于 `/etc/openwrt-epg-sync/config.conf`（或根据你实际的项目路径）：
-
-```ini
-
-# EPG 数据源链接 / EPG Source URL
-EPG_SOURCE_URL="http://example.com/epg.xml"
-
-# 输出保存路径 / Output Path
-OUTPUT_PATH="/www/epg.xml"
-
-# 日志保留天数 / Log Retention Days
-LOG_RETENTION_DAYS=7
-
-```
+| 路径 | 作用 |
+| --- | --- |
+| `/root/iptv/epgctl.py` | 控制层：doctor / status / observe |
+| `/root/iptv/update_epg_only.sh` | 调度层：下载与触发 |
+| `/root/iptv/clean_epg_only.py` | 业务层：融合与净化 |
+| `/root/iptv/channels.json` | 频道 ID 映射配置 |
+| `/root/iptv/epg_state.json` | 控制层状态（运行时生成） |
+| `/root/iptv/epg_sync.log` | 同步日志（运行时生成） |
 
 ---
 
-## ⏰ 定时任务设置 | Automated Cron Job
+## ⏰ 定时任务 | Cron
 
-为了保证 EPG 数据保持最新，建议在 OpenWrt 的计划任务（Crontab）中添加定时执行命令。
-
-在 OpenWrt Web 界面（LuCI -> 系统 -> 计划任务）或编辑 `/etc/crontabs/root` 添加以下内容：
+推荐的计划任务（从实机镜像还原的原文，每个偶数整点执行一次 doctor）：
 
 ```bash
-# 每天凌晨 3:00 自动同步一次 EPG 数据
-0 3 * * * /usr/bin/openwrt-epg-sync.sh >/dev/null 2>&1
-
+0 0,2,4,6,8,10,12,14,16,18,20,22 * * * /usr/bin/python3 /root/iptv/epgctl.py doctor
 ```
+
+可选：开机 300 秒后先跑一次，保证开机即有 EPG 决策，不必等整点。在 `/etc/rc.local` 的 `exit 0` 之前加入：
+
+```bash
+( sleep 300 && /usr/bin/python3 /root/iptv/epgctl.py doctor ) &
+```
+
+> 注意：旧版 README 中直接调用 `update_epg_only.sh` 的 cron 示例已废弃。正确入口是 `epgctl.py doctor`。
 
 ---
 
 ## 🧪 手动测试 | Manual Testing
 
-直接在终端运行主脚本以测试同步是否正常：
-
 ```bash
-/usr/bin/openwrt-epg-sync.sh --test
+# 查看全貌（余量 / 节目数 / 覆盖率 / 基线）
+python3 /root/iptv/epgctl.py status
 
+# 只打印决策，不真正执行同步
+EPG_DRY_RUN=1 python3 /root/iptv/epgctl.py doctor
+
+# 强制走一次完整下载 + 融合
+sh /root/iptv/update_epg_only.sh
 ```
+
+`epgctl.py` 退出码：`0` = 正常，`1` = 已写告警。
 
 ---
 
+## 🔧 回滚开关 | Rollback
 
-## 🛠️ 常见问题与可选依赖 | Troubleshooting & Optional Dependencies
+| 环境变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `EPG_STRICT_PRIORITY` | `0` | 设为 `1` 恢复 v16.2.5 的"按天全有或全无"选源行为 |
+| `EPG_FIX_PERM` | `0` | 设为 `1` 才执行目录权限收敛（默认仅告警） |
+| `EPG_LOG_STDERR` | `auto` | stderr 归档策略：`auto` / `0` / `1` |
+| `LOG_KEEP_LINES` | `2000` | 日志保留行数 |
+| `MIN_OUTPUT_BYTES` | `10240` | 输出体积下限（低于只告警，不阻断） |
 
-### 1. 提示 `当前固件未内置 timeout，直接执行 Python...`
+---
 
-* **原因**：OpenWrt 默认的 BusyBox 可能未内置 `timeout` 命令。虽然脚本可以正常运行，但在无人值守（Cron）模式下，若遇到异常文件导致 Python 解析卡死，缺乏超时保护可能会占用系统资源。
-* **解决方法**：建议安装 `coreutils-timeout` 以启用进程超时保护：
+## 🛠️ 常见问题 | Troubleshooting
 
-  ```bash
-  opkg update
-  opkg install coreutils-timeout
+### `目标文件未发生变化` 但日志显示写入成功
+多半是 BusyBox 缺少 `stat`：脚本两次快照都拿到 `none`，mtime 比较必然落入误报分支。安装 `coreutils-stat` 后重跑即可；EPG 数据本身正常。
 
-### 2. Cron 定时任务无法按时触发？
+### Jellyfin 节目单对不上（频道有流没节目）
+M3U 的 `tvg-id` 是数字（如 CCTV1=901），而 EPG 文件 channel id 是频道名（CCTV1）。需修改**源 M3U**（如 `/mnt/sda1/iptv.m3u`）：用 awk 将 `tvg-id="数字"` 换成同行 tvg-name，CCTV 4K 特例改为 "CCTV 4K"，然后重启 rtp2httpd 重新生成 `playlist.m3u`。只改生成后的文件会在重启后回退。
 
-  * 请确保 OpenWrt 的 `cron` 服务已开启并随系统自启：
+### EPG 地址填哪个
+- M3U 调谐器：`http://192.168.5.2:5140/playlist.m3u`
+- XMLTV 节目单：`http://192.168.5.2:5000/epg_mini.xml`（与 `5140/epg.xml` 内容一致）
 
-  ```bash
-  /etc/init.d/cron enable
-  /etc/init.d/cron start
+### Docker 容器读不到宿主机 5000/5140
+fw4 默认 REJECT 容器到宿主机的流量，UCI rule 在 `handle_reject` 之后不生效。需在 input 链 insert 放行规则：
 
+```bash
+nft insert rule inet fw4 input ip saddr 172.28.0.0/24 ip daddr 192.168.5.2 tcp dport { 5000, 5140 } counter accept comment "docker-to-rtp2httpd"
 ```
 
 ---
@@ -125,22 +155,20 @@ LOG_RETENTION_DAYS=7
 
 本项目本身不托管、不修改、不分发任何受版权保护的电视节目流或 EPG 数据。核心功能仅为提供一个自动化的同步与数据转换环境。
 
-特别感谢以下开源/免费的 EPG 数据源提供者，没有他们的无私奉献，本项目将无法正常运作：
+感谢以下开源/免费的 EPG 数据源提供者：
 
-* **112114 EPG** ([epg.112114.xyz](https://epg.112114.xyz/)) - 提供高质量、高精度的中文 EPG 节目单数据。
-* **Fanmingming EPG** ([GitHub Raw](https://raw.githubusercontent.com/fanmingming/live)) - 提供丰富且持续维护的 Live/EPG 规则与列表。
-* **Yang-1989 EPG** ([GitHub Raw](https://raw.githubusercontent.com/Yang-1989/m3u)) - 提供全面且实用的 IPTV EPG 资源支持。
+- **112114 EPG** ([epg.112114.xyz](https://epg.112114.xyz/))
+- **Fanmingming EPG** ([GitHub Raw](https://raw.githubusercontent.com/fanmingming/live))
+- **Yang-1989 EPG** ([GitHub Raw](https://raw.githubusercontent.com/Yang-1989/m3u))
 
-> **⚠️ 免责声明 (Disclaimer)**：请用户在使用本项目时，务必遵守所在国家/地区的法律法规以及对应数据源的使用条款。本项目对由于滥用第三方接口导致的 IP 封禁或版权纠纷不承担任何责任。
+> ⚠️ **免责声明**：请用户遵守所在国家/地区的法律法规及数据源使用条款。本项目对滥用第三方接口导致的 IP 封禁或版权纠纷不承担责任。
+
 ---
 
 ## 📜 许可证 | License
 
-本项目采用 [MIT License](https://www.google.com/search?q=LICENSE) 开源许可证。
-
----
+MIT License — 见 [LICENSE](LICENSE)。
 
 ## 📡 作者 | Author
 
-* GitHub: [@fnshiwu](https://github.com/fnshiwu)
-
+GitHub: [@fnshiwu](https://github.com/fnshiwu)

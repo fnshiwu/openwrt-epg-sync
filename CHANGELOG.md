@@ -1,0 +1,119 @@
+# 更新经历 / Changelog
+
+本文记录 `openwrt-epg-sync` 从 2026-07 建库到 2026-12 的演进。素材来自三处：仓库提交历史、桌面脚本 `D:\Users\Jack\Desktop\iptv` 内嵌的版本说明、以及 WorkBuddy 工作目录（E:\AI\WorkBuddy\...）中 2026-11-23 / 11-26 / 11-29 / 12-03 的工作日志。
+
+---
+
+## 一、版本对照（远程 vs 本地待发布）
+
+| 组件 | 远程（2026-09-01 最后提交） | 本地更新版 | 说明 |
+| --- | --- | --- | --- |
+| `update_epg_only.sh` | v8.2.1 | **v8.4.2** | 下载与调度层，新增看门狗误报修复等 |
+| `clean_epg_only.py` | v16.2.4 | **v16.4.1** | 多源融合净化层，修 P0 崩溃与逻辑错位 |
+| `epgctl.py` | 无 | **v0.5（新增）** | 调度控制层：观测 / 决策 / 按需触发同步 |
+| `channels.json` | 无 | 新增 | 频道 ID 映射配置 |
+| `epg_state.json` | 无 | 新增（运行时） | 控制层状态文件 |
+| `epg_sync.log` | 无 | 新增（运行时） | 同步日志 |
+
+架构从"两层被动脚本"升级为"三层主动控制"：
+
+```
+crontab（每 2 小时）→ epgctl.py doctor（决策 / 心跳 / 余量）
+                          └→ 有余量则跳过；不足则调 update_epg_only.sh
+                                  └→ 下载 3 源 → clean_epg_only.py 融合 → 写 /mnt/sda1/epg_mini.xml → SIGHUP rtp2httpd
+```
+
+---
+
+## 二、仓库提交历史（2026-07 ~ 2026-09）
+
+- 2026-07-25 初始提交：OpenWrt 多源 EPG 同步与清洗脚本；同日补 MIT License。
+- 2026-07-25~26 多轮 README 完善：项目介绍、安装、配置、cron 示例；补充 `coreutils-timeout` 可选依赖与 FAQ；增加对 112114 / Fanmingming / Yang-1989 三个 EPG 数据源的鸣谢与免责声明（项目本身不托管/修改/分发版权数据）。
+- 2026-09-01 `Update EPG sync script to version 8.2.1`；同日 `Upgrade to v16.2.4 with optimizations and fixes`（改进标题清理正则、错误处理）。
+
+---
+
+## 三、代码演进（脚本内嵌变更史）
+
+### `clean_epg_only.py`：v16.2.5 → v16.4.1
+
+- **v16.3.0**：日期窗口改按归一化本地日期过滤；多源融合改为"高优先级铺底 + 低优先级填空隙"；`iterparse` 定期 `clear()` 根治内存增长；时间解析先剥离时区再取数字；熔断新增覆盖率维度；单源损坏不再终止全局。
+- **v16.3.2**：解析中断不再谎报"解析完毕"；本地时区 ≠ +0800 时告警；时间缓存 `maxsize` 收敛（命中数不变，峰值内存 -27 MB）。
+- **v16.4.0**（纯效率，判定门槛与日志关键字不变）：紧凑时间格式快路径 2.6×；XML 标签本地名提取缓存 1.65×；括号计数尾字符预检 3.5×；熔断判定提前到写盘前。15 万条实测 2.43s → 1.51s，输出 md5 一致。
+- **v16.4.1**（三次深度审核）：修 P0 空标题 `IndexError` 导致整源解析中断；日期窗口统一取 +0800，修复设备非 +0800 时区下每天 08:00 后整天错位；区间重叠判定由 O(n) 全扫改 O(log n) 二分查邻居；无节目频道日志按配置顺序稳定输出。保留 `EPG_STRICT_PRIORITY=1` 回滚开关，可一键回到 v16.2.5 的"按天全有或全无"选源行为。
+
+### `update_epg_only.sh`：v8.2.2 → v8.4.2
+
+设计原则始终遵循：只增不减、全程降级、可观测优先。
+
+- **首轮深度审核（P0/P1/P2）**：修 `exec 2>/dev/null` 永久吞 stderr；锁文件创建失败静默终止；区分"本次新生成"与"上次遗留旧文件"的假成功；加磁盘空间预检；修 `pkill -P` 与 `kill -9` 顺序颠倒；加孤儿进程清理；日志轮转 500 → 2000 行；暴露 `EPG_STRICT_PRIORITY` 回滚开关；挂载检查、依赖预检、输出体积校验等。
+- **二次审核**：中断时按命令行特征清理任意深度后代进程；区分"退出码已知"与"信号中断/OOM"；`WORKDIR` 软链检查。
+- **v8.4.1（三次审核）**：`( ... ) 200>&- &` 在 dash 下语法错误 → 改进子 shell 先 `exec 200>&-`；退出码空串导致 `illegal number` → 回退 1；`df/wc` 前导空格导致比较报错 → 数字净化。
+- **v8.4.2（实机观察）**：下载超时看门狗被自己的清理动作抢跑，误打"下载超时"（实测 3 源 4 秒完成、总耗时 1.90s 却报超时）→ 先 -9 看门狗本体再清 sleep，且超时分支加结果校验：三源都已落地即视为无损失。
+- **v8.4.0**：SIGHUP 重载由串行 sleep 改统发信号 + 等待一次（2 进程 2s → 1s）；看门狗 `/proc` 扫描复用 `_kill_matching`；源文件名常量化；移除冗余 `flock -u`。
+
+### `epgctl.py`：v0.1 → v0.5（新增控制层）
+
+- **v0.2**：修 doctor 在"余量充足 + 今日已成功"路径的 `UnboundLocalError` 崩溃；移除 mtime 快路径（同秒重写/FAT 2 秒粒度会误判未刷新）；刷新判定改为 mtime 变新或窗口末端变远取或。
+- **v0.3**：触发判据从"今日是否有产出"改为"距上次成功多久"——原判据每天 00:00 后恒为真，半夜连补耗光重试额度；新判据：余量 < 12h 同步 / < 8h 同步并告警 / 距上次成功 ≥ 36h 补跑 / 过 9:00 今日无产出补跑。
+- **v0.4**：dry-run 真正只读（此前 `observe()` 会 `save_state()` 推后心跳基准）；去掉 state 中重复的 `observed` 嵌套结构。
+- **v0.5（四次深度审核）**：产出不可用时 doctor 由"只告警"改为最高优先级触发自愈（受节流与每日上限约束）；state/baseline 损坏时按空状态重建；`crond` 存活判断改读 `/proc/<pid>/comm` 精确匹配（此前 `ps` 子串匹配会把命令行里提到 crond 的进程也算活）；删语义重叠的 `QUIET` 开关与永不命中的 `[ALERT]` 前缀。
+
+> v0.5 的 `crond` 判活修复对应 2026-11-23 代码审查发现的 medium 问题：新增 `_ps_command_names()`，只取 `comm` 列精确匹配 `crond`，ps 完全不可用时返回 True 避免误报；6 个 monkeypatch 用例全部通过。
+
+---
+
+## 四、实机部署与排障经历（来自 WorkBuddy 工作日志）
+
+### 2026-11-23 — 代码审查
+- 对桌面 `iptv` 目录做全文件审查（`ocr delegate preview`），5/5 覆盖，无 critical/high；除上述 medium 外，另发现 `clean_epg_only.py` 两处不可达的结束时间兜底分支（low）。Python / shell / JSON 语法校验全部通过。
+- 经验：GitHub 连接令牌当时为只读，`push_files` / `create_branch` 返回 403；改用用户提供的写权限 PAT，经 REST API（blob → tree → commit → ref）完成推送，推送前后 blob SHA 逐一 MATCH。PAT 未写入任何文件。
+
+### 2026-11-26 — rtp2httpd 升级后 IPTV 排障（ImmortalWrt 192.168.5.2）
+- `fcc_listen_port_range='15970'` 只配一个端口导致频道 503；改为 `'15970-16000'`。UCI 段名是 `@instance[0]`。
+- 上游 IPTV 口是 `eth0`（光猫 iTV），不要改成 `eth1`（LAN）。
+- Docker 容器（172.28.0.0/24）访问宿主机 5000/5140 被 fw4 默认 REJECT；UCI rule 在 `handle_reject` 之后不生效。有效做法：`nft insert rule inet fw4 input ip saddr 172.28.0.0/24 ip daddr 192.168.5.2 tcp dport { 5000, 5140 } counter accept comment "docker-to-rtp2httpd"`；持久化写 `/etc/rtp2httpd-firewall.sh` 由 `/etc/rc.local` 调用。
+- 注意 `/etc/nftables.d/*.nft` 里写 `chain input {...}` 会与 fw4 生成的链冲突；fw4 include 只能定义带 hook 的新 chain。
+- EPG 地址：M3U 调谐器用 `http://192.168.5.2:5140/playlist.m3u`；XMLTV 用 `http://192.168.5.2:5000/epg_mini.xml`（与 `5140/epg.xml` md5 一致）。`x-tvg-url` 在 M3U 第一行。
+- **tvg-id 坑**：M3U 里 `tvg-id` 是数字（CCTV1=901），EPG 文件 channel id 是频道名（CCTV1），节目单对不上。用 awk 把数字 id 换成 tvg-name；CCTV 4K 特例需 sed 改成 "CCTV 4K"。永久修复是改源文件 `/mnt/sda1/iptv.m3u` 后 `rtp2httpd restart`——否则 rtp2httpd 重新生成 M3U 后会回退。
+- 事故：非正常断电导致 sda1 ext4 orphan file 损坏，挂载失败后 dockerd 在内存 overlay 上建空库，`docker ps -a` 为空，误以为容器丢失。`e2fsck -fy` 修复后重启 dockerd + `docker compose up -d`，数据零丢失。教训：用 `reboot` 正常重启。
+
+### 2026-11-29 — Jellyfin "又不能播了"（自愈）+ 续期链路
+- 探测确认 5140/5000 全部 200、CCTV1 流正常；Jellyfin 8096 版本 12.4.0。发现 tvg-id 又回退成数字（印证上条）。
+- 生成 `playlist_fixed.m3u`：96 处数字 tvg-id 替换为 tvg-name，96 个频道 id 与 EPG 的 86 个 channel id 完全覆盖（10 个重复来自 HD/同台多版本）。
+- Caddy 证书续期链路 `EOF` 判读法：`EOF` = 1080 有人接但握手被关（问题在 socat 目标 1070）；`connection refused` = proxybridge 挂；`i/o timeout` = 防火墙/路由。实测确认宿主机 sing-box 未在 1070 监听。
+
+### 2026-12-03 — 固件重置从零重建
+- Docker 容器出网 000 根因：fw4 只放行 docker0，自定义网桥被 `handle_reject` 用 TCP RST 即时拒绝。修复 `/etc/docker-fw4.sh` 对 `br-homelab` 在 input/forward 两链 insert accept，注册为 uci firewall include。验证：Jellyfin → IPTV 5140 = 200。
+- **EPG "目标文件未发生变化"误报根因**：重刷后 BusyBox 缺 `stat`，脚本两次快照都返回 `none`，mtime 比较必然落入误报分支。Python 日志实际显示原子写入成功（0.68 MB）、节目窗口为当天新数据。修复：`opkg install coreutils-stat`，不改脚本。
+- **rtp2httpd 多进程正解**：master-worker 架构（类似 nginx）用 `SO_REUSEPORT` 分担组播，不是重复启动，不要 `killall`。实测 1 master + 1 worker，仅 worker 持有 5140 监听。
+- **从镜像挖出真实 crontab**（此前导出的版本是错的，来自简化版、遗漏了 epgctl.py）：
+  ```
+  0 0,2,4,6,8,10,12,14,16,18,20,22 * * * /usr/bin/python3 /root/iptv/epgctl.py doctor
+  ```
+  三点差异：调 `epgctl.py doctor` 而非直接 `update_epg_only.sh`；显式列出 12 个偶数整点；绝对路径 `/usr/bin/python3`。
+- **从镜像挖出 rc.local**：开机 5 秒挂 swapfile；300 秒后后台跑一次 `epgctl doctor`（保证开机即有决策，不等整点）；执行 rtp2httpd 防火墙脚本。
+- 镜像中 `epgctl.py` 与桌面版逐字节一致（25817/25817，v0.5）；桌面缺 `patch_v842.py.sh`（一次性补丁，不影响运行）。
+- 拓扑最终修正：`eth0` = IPTV 专线口（无 IPv4，二层组播）；`eth1 → br-lan` = 静态 192.168.5.2/24（不是 DHCP）。此前"旁路由自动获取 IP"是记忆偏差。
+
+---
+
+## 五、沉淀的经验原则
+
+1. **架构分工**：日志只给人看，判定一律读 `state.json`；`epgctl` 只做控制不接管发布，即使它出错也不影响既有流程。
+2. **升级兼容性**：只增不减、全程降级、可观测优先；任何新限制默认只告警不阻断，并留一键回滚开关。
+3. **时区一致性**：节目时间与日期窗口必须同一把尺子（+0800），否则静默错位一整天。
+4. **误报排查**：先看"报错类型变化"而非"有没有报错"；例如 `refused → timeout` 才是防火墙放通的信号。
+5. **备份完整性**：备份/恢复要从原始镜像挖 crontab、rc.local、自定义 nft 脚本，简化版导出会漏掉控制层文件。
+6. **数据源合规**：项目只提供同步与转换环境，不托管/修改/分发版权 EPG 数据，用户需遵守数据源条款。
+
+---
+
+## 六、本次发布内容（2026-12-04）
+
+- 更新 `update_epg_only.sh` → v8.4.2
+- 更新 `clean_epg_only.py` → v16.4.1
+- 新增 `epgctl.py` v0.5、`channels.json`
+- 新增 `CHANGELOG.md`（本文）
+- 更新 `README.md`：改为三层架构说明、修正 cron 示例、补充 `coreutils-stat` / `coreutils-timeout` 依赖、补充状态与回滚开关说明
+- 新增 `.gitignore`：忽略 `epg_sync.log`、`epg_state.json` 等运行时产物
