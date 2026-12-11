@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================
-# 多源 EPG 安全下载与调度脚本 (OpenWrt 极简生产版 v8.4.2)
+# 多源 EPG 安全下载与调度脚本 (OpenWrt 极简生产版 v8.4.3)
 # ------------------------------------------------------------
 # 基于 v8.2.2 修复。修复原则（保证无人值守平稳运行）：
 #   1. 只增不减 —— 不新增会让"原本成功的任务"变成失败的判定门槛
@@ -49,6 +49,12 @@
 #       实测：三次下载 4 秒内全部完成、总耗时 1.90 秒，日志却打出"下载超时"。
 #       修复两层：① 改成先 -9 看门狗本体再清 sleep；② 超时分支加结果校验 ——
 #       三个源都已落地即视为无损失，不打告警也不扫描 /proc 杀进程。
+# ------------------------------------------------------------
+# 事后审计修复项（v8.4.3，详见 openwrt-epg-sync-审计报告.md M1）：
+#   B3 [回归] 成功判定快照硬依赖 stat；缺 stat 时前后快照都是 "none"、_mtime=0，
+#       Python 即使写成功也被判"未变化"。v8.2.1 用 [ -s ] 不依赖 stat。
+#       修复：① 依赖预检增加 stat（缺失告警不阻断，走 wc/cksum 降级）；
+#       ② 快照改为专用 _epg_snapshot()，stat 缺失时降级到 cksum+size 指纹。
 # ------------------------------------------------------------
 # v8.4.0 改动：纯效率与简洁化，判定门槛与日志关键字一字未改
 #   1. SIGHUP 重载由"每个进程串行 sleep 1"改为"统发信号 → 等待一次 → 统一确认"，
@@ -145,6 +151,27 @@ file_size_bytes() {
     _sz=$(printf '%s' "$_sz" | tr -cd '0-9')
     [ -n "$_sz" ] || _sz=0
     echo "$_sz"
+}
+
+# [FIX-B3] 产出文件指纹（成功判定的前后快照统一走这里）：
+#   - stat 可用：inode.mtime.size，os.replace 原子替换必变（原行为，主判据）
+#   - stat 缺失：降级到 cksum+size。cksum 是 busybox 内置 applet，几乎必有；
+#     以内容校验和取代 mtime，避免"缺 stat → 前后都 none → 写成功却判失败"。
+#   - 连 cksum 都没有：退到纯 size（仍能识别体积变化，比 none 恒相等强）
+# 全程失败才回 "none"，此时明确无法判定，交由上层按 _py_rc 处理。
+_epg_snapshot() {
+    [ -f "$1" ] || { echo "none"; return 0; }
+    if command -v stat >/dev/null 2>&1; then
+        _ss=$(stat -c '%i.%Y.%s' "$1" 2>/dev/null) || _ss=""
+        [ -n "$_ss" ] && { echo "$_ss"; return 0; }
+    fi
+    _sz=$(file_size_bytes "$1")
+    if command -v cksum >/dev/null 2>&1; then
+        _ck=$(cksum "$1" 2>/dev/null) || _ck=""
+        _ck=${_ck%% *}                       # cksum 输出 "<校验和> <字节数> <文件名>"，取首字段
+        [ -n "$_ck" ] && { echo "c.${_sz}.${_ck}"; return 0; }
+    fi
+    echo "s.${_sz}"
 }
 
 rotate_log_safely() {
@@ -303,7 +330,7 @@ verify_file_validity() {
 
 smart_download() {
     _raw_url="$1"; _out_filename="$2"; _min_size="${3:-1024}"; _use_mirror="${4:-0}"
-    _ua="OpenWrt-EPG-Sync/8.4.2"
+    _ua="OpenWrt-EPG-Sync/8.4.3"
     _target_path="${WORKDIR}/${_out_filename}"
     _tmp_file="${_target_path}.tmp"
 
@@ -374,6 +401,12 @@ main() {
     fi
     if ! command -v python3 >/dev/null 2>&1; then
         log "❌ 依赖缺失: python3 不可用，终止"; return 1
+    fi
+    # [FIX-B3] stat 缺失不再致命：_epg_snapshot 会自动降级到 cksum/size。
+    # 但明确告警一次，避免现场再次出现"写成功却判失败"却无人知道根因（12-03 曾靠装
+    # coreutils-stat 绕过）。保留告警而非阻断，遵循"只增不减"原则。
+    if ! command -v stat >/dev/null 2>&1; then
+        log "⚠️ 警告: stat 不可用，产出判定降级为 cksum/size 指纹（建议安装 coreutils-stat）"
     fi
     if ! command -v flock >/dev/null 2>&1; then
         # 若直接执行 flock -n 200，命令不存在返回 127 会命中 "已有任务在运行" 分支而静默退出
@@ -452,7 +485,7 @@ main() {
 
     cleanup_workdir
     log "--------------------------------------------------"
-    log "📥 开始多源 EPG 同步流 (v8.4.2)..."
+    log "📥 开始多源 EPG 同步流 (v8.4.3)..."
     log "--------------------------------------------------"
 
     # 注意每处结尾的 200>&- ：flock 锁绑定的是"打开文件描述"而非进程，
@@ -535,9 +568,10 @@ main() {
     _py_rc_file="${WORKDIR}/.py_rc"
     rm -f "$_py_rc_file" 2>/dev/null
 
-    # [FIX-P1-1] 运行前快照：Python 采用 os.replace 原子写，成功更新后 inode/mtime 必然变化。
+    # [FIX-P1-1 + FIX-B3] 运行前快照：Python 采用 os.replace 原子写，成功更新后 inode/mtime 必然变化。
     # 仅用 [ -s ] 判断会把"上次遗留的旧文件"误判为本次成功（Python 返回 0 却未写文件时尤其危险）。
-    _snap_before=$(stat -c '%i.%Y.%s' "$EPG_TARGET" 2>/dev/null || echo "none")
+    # [FIX-B3] 统一走 _epg_snapshot：stat 可用取 inode.mtime.size，缺失降级到 cksum+size。
+    _snap_before=$(_epg_snapshot "$EPG_TARGET")
     _run_start=$(date +%s)
 
     # Python 配置区仅读取 WORKDIR / PERSIST_DIR / TARGET_EPG_PATH，其余导出均为冗余
@@ -577,13 +611,15 @@ main() {
     fi
     rm -f "$_py_rc_file" 2>/dev/null
 
-    _snap_after=$(stat -c '%i.%Y.%s' "$EPG_TARGET" 2>/dev/null || echo "none")
+    _snap_after=$(_epg_snapshot "$EPG_TARGET")
     _mtime=$(stat -c '%Y' "$EPG_TARGET" 2>/dev/null || echo 0)
 
     # 判定"本次是否真的写入"：
-    #   1) 快照（inode.mtime.size）变化 —— 原子替换必然命中
+    #   1) 快照变化 —— stat 路径下为 inode.mtime.size（原子替换必命中）；
+    #      stat 缺失时为 cksum+size（内容或体积变化即命中）。[FIX-B3]
     #   2) 兜底：mtime 严格晚于本次启动时刻 —— 覆盖"就地写入且恰好落在同一秒"导致快照相同的情况。
     #      用 -gt 而非 -ge，避免"遗留文件恰好在本秒被外部写过"被误判为本次更新。
+    #      注意：stat 缺失时 _mtime 恒为 0，此兜底自动失效，但主判据（cksum）已覆盖此场景。
     #      真实 Python 走 os.replace（inode 必变），主判据即可命中，此兜底极少触发。
     if [ "$_snap_before" != "$_snap_after" ]; then
         _updated=1

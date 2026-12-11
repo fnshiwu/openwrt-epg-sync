@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-epgctl.py —— EPG 调度控制层 v0.5
+epgctl.py —— EPG 调度控制层 v0.6
 
 变更：
+  v0.6（事后审计，详见 openwrt-epg-sync-审计报告.md M2）
+   11. [P1 资源泄漏] run_sync 超时原用 subprocess.run(timeout=900)，超时只向直接
+       子 shell 发 SIGKILL：shell 的 EXIT trap 捕获不到，内部后台 python3/curl
+       变孤儿延迟写盘却不发 SIGHUP —— "磁盘已更新、服务内存仍旧数据"。
+       现改为 Popen + start_new_session 建独立进程组，超时梯度终止整组（TERM→KILL）。
   v0.5（四次深度审核）
     7. [P1 逻辑] doctor 在"产出不可用"时只告警就退出，从不尝试同步 ——
        产出文件被误删 / U 盘掉线这类恰恰最需要自愈的情形，只能干等人工发现。
@@ -57,6 +62,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -291,6 +297,56 @@ def _shell() -> list:
     return ["busybox", "ash"] if shutil.which("busybox") else ["sh"]
 
 
+def _kill_process_group(proc: subprocess.Popen, timeout=SYNC_TIMEOUT_SEC):
+    """超时后终止子进程所在的整个进程组。
+
+    [FIX-C2] 原实现 subprocess.run(timeout=) 在超时时只对直接子 shell 发 SIGKILL：
+      - shell 的 EXIT trap（kill_orphans）捕获不到 SIGKILL，内部后台的
+        timeout/python3/curl 全部变成孤儿继续运行；
+      - 这些孤儿可能延迟写入 EPG_TARGET，却不发 SIGHUP —— 结果是磁盘已更新、
+        rtp2httpd 内存里仍是旧数据，且本次还被判为"同步失败"。
+    现在用 start_new_session=True 让同步脚本自成进程组（pgid == 其 pid），
+    超时时对本组做 TERM → 宽限 → KILL 的梯度终止，与 shell 侧 kill_orphans 同策略，
+    确保后台进程一并退出，不留孤儿。
+    """
+    try:
+        pgid = os.getpgid(proc.pid)          # start_new_session 下等于 proc.pid
+    except ProcessLookupError:
+        return                               # 进程已自行退出
+    except (OSError, AttributeError):
+        pgid = proc.pid                      # 某些平台不支持 getpgid，回退到 pid
+
+    def _signal_group(sig):
+        # 非 POSIX 平台（如 Windows）没有 killpg，直接回退到杀子进程。
+        if not hasattr(os, "killpg"):
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+            return
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.send_signal(sig)        # 最后回退：至少干掉直接子 shell
+            except OSError:
+                pass
+
+    # Windows 的 signal 模块没有 SIGKILL，用 SIGTERM 的数值兜底（POSIX 下为 9）
+    _sigkill = getattr(signal, "SIGKILL", 9)
+    for sig, grace in ((signal.SIGTERM, 3), (_sigkill, None)):
+        _signal_group(sig)
+        if grace is None:
+            break
+        try:
+            proc.wait(timeout=grace)
+            return                           # 组内已全部退出
+        except subprocess.TimeoutExpired:
+            continue                         # 仍有存活，升级到 SIGKILL
+
+
 def run_sync(st: dict):
     """返回 True/False=同步后产出是否刷新；None=dry-run 未执行。
     判定以"产出是否刷新"为准，不以退出码为准
@@ -306,15 +362,22 @@ def run_sync(st: dict):
     st["attempts"] = st.get("attempts", 0) + 1
     save_state(st)
     log(f"🔁 [ctl] 触发同步: {SYNC_CMD}")
+    # [FIX-C2] 用 Popen + start_new_session 建立独立进程组，超时时对整组梯度终止，
+    # 避免子 shell 被 SIGKILL 后其内部 python3/curl 变孤儿延迟写盘却不发 SIGHUP。
+    _proc = None
     try:
         with open(LOG_PATH, "ab") as f:
-            subprocess.run(_shell() + [SYNC_CMD], stdout=f, stderr=subprocess.STDOUT,
-                           timeout=SYNC_TIMEOUT_SEC)
+            _proc = subprocess.Popen(_shell() + [SYNC_CMD], stdout=f, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+            _proc.wait(timeout=SYNC_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
-        alert(f"同步执行超过 {SYNC_TIMEOUT_SEC}s 未完成")
+        alert(f"同步执行超过 {SYNC_TIMEOUT_SEC}s 未完成，已终止整个子进程组")
+        _kill_process_group(_proc)
         return False
     except OSError as e:
         alert(f"同步执行失败: {e}")
+        if _proc is not None and _proc.poll() is None:
+            _kill_process_group(_proc)
         return False
 
     st2, refreshed = observe()
