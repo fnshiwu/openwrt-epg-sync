@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-epgctl.py —— EPG 调度控制层 v0.6
+epgctl.py —— EPG 调度控制层 v0.7
 
 变更：
+  v0.7（事后审计 low，详见 openwrt-epg-sync-审计报告.md L4）
+   12. [P2] state 的 baseline.progs/coverage 内部类型未校验：合法 JSON 里若为
+       字符串/混合类型，median() 与大小比较抛 TypeError，doctor 以 rc=1 退出
+       且写不出状态。新增 _sanitize_baseline()，在 load_state 唯一入口与
+       baseline_deviation 就地双重清洗，非数字样本一律丢弃。
   v0.6（事后审计，详见 openwrt-epg-sync-审计报告.md M2）
    11. [P1 资源泄漏] run_sync 超时原用 subprocess.run(timeout=900)，超时只向直接
        子 shell 发 SIGKILL：shell 的 EXIT trap 捕获不到，内部后台 python3/curl
@@ -189,6 +194,32 @@ def scan(path: str) -> dict:
 
 
 # ---------------- 状态 ----------------
+def _sanitize_baseline(st: dict):
+    """把 baseline.progs / baseline.coverage 规整为"仅含数字的列表"。
+
+    [FIX-C3] v0.5 只校验了顶层是 dict 和 baseline 本身是 dict，漏了内部结构：
+      {"baseline": {"progs": "abc", "coverage": "def"}} 这类合法 JSON 会让
+      median("abc") 返回字符、med_p > 0 触发 str/int 比较 TypeError，
+      doctor 遂以 rc=1 退出且再也写不出状态；status 的 len(base.get(...))
+      也会在字符串上抛异常。此处在唯一入口 load_state 统一清洗一次，
+      status / observe / doctor 三条路径全部覆盖。
+    规则：非 dict 的 baseline 按空基线重建；两项样本非 list 或含非数字元素时
+    丢弃坏值（保留数值元素），宁可样本不足不判定，也不让心跳崩掉。
+    """
+    base = st.get("baseline")
+    if not isinstance(base, dict):
+        st["baseline"] = {}
+        return
+    for key in ("progs", "coverage"):
+        val = base.get(key)
+        if not isinstance(val, list):
+            base[key] = []
+            continue
+        clean = [v for v in val if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if len(clean) != len(val):
+            base[key] = clean
+
+
 def load_state() -> dict:
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:
@@ -201,6 +232,7 @@ def load_state() -> dict:
     if not isinstance(st, dict):
         return {}
     st.pop("observed", None)      # v0.4 起观测结果一律平铺在顶层，丢弃历史嵌套副本
+    _sanitize_baseline(st)        # [FIX-C3] 第三层：baseline 内部字段类型校验
     return st
 
 
@@ -276,7 +308,10 @@ def hours_since_success(st: dict) -> float:
 
 def baseline_deviation(st: dict) -> list:
     """相对基线的偏离告警；样本不足时不判定，避免冷启动误报"""
-    base = st.get("baseline") if isinstance(st.get("baseline"), dict) else {}
+    # [FIX-C3] 双重保险：load_state 入口已清洗一次；这里再就地防御，覆盖
+    # 直接传入未经 load_state 的 st（如 observe 内部链路）的场景。
+    _sanitize_baseline(st)
+    base = st["baseline"]
     progs_hist, cov_hist = base.get("progs", []), base.get("coverage", [])
     if len(progs_hist) < BASELINE_MIN_SAMPLES:
         return []

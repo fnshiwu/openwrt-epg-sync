@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.4.1 (稳定性修复版)
+EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.4.2 (稳定性修复版)
 =================================================================================
+
+v16.4.2（事后审计 low 修复，详见 openwrt-epg-sync-审计报告.md L3）：
+  · parse_epg_time 的"仅日期"兜底原补 "0000" 只得 12 位，datetime 构造对空串
+    int("") 抛 ValueError 被吞，该分支永远返回 None；现补 6 个 0 凑满 14 位，
+    8 位纯日期（如 20260827）现正确解析为当日 00:00:00。
 设计原则（面向无人值守平稳运行，历次修复均逐条遵守）：
   1. 只增不减 —— 不新增剔除规则、不提高既有熔断门槛，
                   避免"原本跑成功的任务"在升级后突然被拦截。
@@ -331,7 +336,10 @@ def parse_epg_time(time_str: str):
         elif len(digits) == 12:
             digits += "00"                 # 缺秒
         elif len(digits) == 8:
-            digits += "0000"               # 仅日期
+            # [FIX-C5] 原补 "0000" 只得 12 位，下方 digits[12:14] 取到空串 → int("")
+            # 抛 ValueError 被吞，本兜底分支永远返回 None。补 6 个 0 凑满 14 位，
+            # 表示当天 00:00:00，让"仅日期"格式真正可用。
+            digits += "000000"             # 仅日期 → 当日 00:00:00
         else:
             # 兜底：回退 v16.2.5 实现，确保不比修复前更差
             digits = time_str.translate(_NON_DIGIT_TRANS)[:14]
@@ -730,7 +738,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
         with open(tmp_path, 'w', encoding='utf-8', buffering=8192) as f:
             f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-            f.write('<tv generator-info-name="EPG-Combiner v16.4.1" source-info-name="Multi-Source Fusion">\n')
+            f.write('<tv generator-info-name="EPG-Combiner v16.4.2" source-info-name="Multi-Source Fusion">\n')
 
             for ch_id in sorted_ch:
                 safe_ch = safe_names[ch_id]
@@ -802,7 +810,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
 def main():
     start_time = time.time()
-    log("EPG 净化与融合引擎启动 (v16.4.1 稳定性修复版)")
+    log("EPG 净化与融合引擎启动 (v16.4.2 稳定性修复版)")
 
     now_dt = datetime.now()
     if now_dt.year < 2020 or now_dt.year > 2099:

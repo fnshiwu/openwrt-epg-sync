@@ -9,8 +9,8 @@
 | 组件 | 远程（2026-09-01 最后提交） | 本地更新版 | 说明 |
 | --- | --- | --- | --- |
 | `update_epg_only.sh` | v8.2.1 | **v8.4.3** | 下载与调度层，新增看门狗误报修复、stat 降级 |
-| `clean_epg_only.py` | v16.2.4 | **v16.4.1** | 多源融合净化层，修 P0 崩溃与逻辑错位 |
-| `epgctl.py` | 无 | **v0.6（新增）** | 调度控制层：观测 / 决策 / 按需触发同步 |
+| `clean_epg_only.py` | v16.2.4 | **v16.4.2** | 多源融合净化层，修 P0 崩溃与逻辑错位 |
+| `epgctl.py` | 无 | **v0.7（新增）** | 调度控制层：观测 / 决策 / 按需触发同步 |
 | `channels.json` | 无 | 新增 | 频道 ID 映射配置 |
 | `epg_state.json` | 无 | 新增（运行时） | 控制层状态文件 |
 | `epg_sync.log` | 无 | 新增（运行时） | 同步日志 |
@@ -35,7 +35,7 @@ crontab（每 2 小时）→ epgctl.py doctor（决策 / 心跳 / 余量）
 
 ## 三、代码演进（脚本内嵌变更史）
 
-### `clean_epg_only.py`：v16.2.5 → v16.4.1
+### `clean_epg_only.py`：v16.2.5 → v16.4.2
 
 - **v16.3.0**：日期窗口改按归一化本地日期过滤；多源融合改为"高优先级铺底 + 低优先级填空隙"；`iterparse` 定期 `clear()` 根治内存增长；时间解析先剥离时区再取数字；熔断新增覆盖率维度；单源损坏不再终止全局。
 - **v16.3.2**：解析中断不再谎报"解析完毕"；本地时区 ≠ +0800 时告警；时间缓存 `maxsize` 收敛（命中数不变，峰值内存 -27 MB）。
@@ -52,7 +52,7 @@ crontab（每 2 小时）→ epgctl.py doctor（决策 / 心跳 / 余量）
 - **v8.4.2（实机观察）**：下载超时看门狗被自己的清理动作抢跑，误打"下载超时"（实测 3 源 4 秒完成、总耗时 1.90s 却报超时）→ 先 -9 看门狗本体再清 sleep，且超时分支加结果校验：三源都已落地即视为无损失。
 - **v8.4.0**：SIGHUP 重载由串行 sleep 改统发信号 + 等待一次（2 进程 2s → 1s）；看门狗 `/proc` 扫描复用 `_kill_matching`；源文件名常量化；移除冗余 `flock -u`。
 
-### `epgctl.py`：v0.1 → v0.6（新增控制层）
+### `epgctl.py`：v0.1 → v0.7（新增控制层）
 
 - **v0.2**：修 doctor 在"余量充足 + 今日已成功"路径的 `UnboundLocalError` 崩溃；移除 mtime 快路径（同秒重写/FAT 2 秒粒度会误判未刷新）；刷新判定改为 mtime 变新或窗口末端变远取或。
 - **v0.3**：触发判据从"今日是否有产出"改为"距上次成功多久"——原判据每天 00:00 后恒为真，半夜连补耗光重试额度；新判据：余量 < 12h 同步 / < 8h 同步并告警 / 距上次成功 ≥ 36h 补跑 / 过 9:00 今日无产出补跑。
@@ -61,14 +61,14 @@ crontab（每 2 小时）→ epgctl.py doctor（决策 / 心跳 / 余量）
 
 > v0.5 的 `crond` 判活修复对应 2026-11-23 代码审查发现的 medium 问题：新增 `_ps_command_names()`，只取 `comm` 列精确匹配 `crond`，ps 完全不可用时返回 True 避免误报；6 个 monkeypatch 用例全部通过。
 
-### 2026-12-12 事后审计修复（2 个 medium）
+### 2026-12-12 事后审计修复（2 medium + 2 low）
 
-针对 12-04 发布提交 `11eded1` 的深度审计（详见 `openwrt-epg-sync-审计报告.md`），修复两个 medium 问题：
+针对 12-04 发布提交 `11eded1` 的深度审计（详见 `openwrt-epg-sync-审计报告.md`），四个发现全部修复：
 
 - **`update_epg_only.sh` v8.4.2 → v8.4.3**：成功判定的前后快照硬依赖 `stat -c`；设备缺 `stat` 时前后快照都是 `"none"`、`_mtime=0`，Python 即使写成功也被判成"未变化"而误报失败——与 12-03 现场靠安装 `coreutils-stat` 才绕过的故障同源，而 v8.2.1 的 `[ -s ]` 判定并不依赖 stat，属本次引入的回归。现改为：依赖预检补 `stat`（缺失仅告警不阻断），快照统一走 `_epg_snapshot()`——stat 可用取 `inode.mtime.size`，缺失降级到 `cksum+size` 指纹，连 cksum 都没有再退到纯 size。实测 stat 失效下"文件稳定/内容变化/原子替换/文件缺失"四类用例全部通过。
 - **`epgctl.py` v0.5 → v0.6**：同步超时（900s）原用 `subprocess.run(timeout=)`，超时只对直接子 shell 发 SIGKILL——shell 的 EXIT trap 捕获不到，内部后台 `python3`/`curl` 变孤儿延迟写盘却不发 SIGHUP，造成"磁盘已更新、rtp2httpd 内存仍旧数据"。现改为 `Popen + start_new_session` 建独立进程组，超时梯度终止整组（TERM 宽限 3s → KILL），与 shell 侧 `kill_orphans` 同策略。实测嵌套子进程可被完整回收，重复调用幂等。
-
-两个 low 问题（8 位日期补零、`load_state` 内层类型校验）本次未改，已在审计报告中标出。
+- **`clean_epg_only.py` v16.4.1 → v16.4.2**：`parse_epg_time` 的"仅日期"兜底原补 `"0000"` 只得 12 位，`datetime` 构造对空串 `int("")` 抛 `ValueError` 被吞，分支永远返回 `None`。现补 6 个 0 凑满 14 位，8 位纯日期（如 `20260827`）正确解析为当日 `00:00:00`。实测 8/12/14 位及 `+0800`/`Z` 时区全部兼容无回归。
+- **`epgctl.py` v0.6 → v0.7**：state 的 `baseline.progs`/`baseline.coverage` 内部类型未校验——合法 JSON 里若为字符串，`median()` 与大小比较抛 `TypeError`，`doctor` 以 rc=1 退出且写不出状态。新增 `_sanitize_baseline()`，在 `load_state` 唯一入口与 `baseline_deviation` 就地双重清洗，非数字样本（含 `bool`）一律丢弃。实测字符串/混合/非 dict/bool 五种损坏形态全部安全降级。
 
 ---
 
