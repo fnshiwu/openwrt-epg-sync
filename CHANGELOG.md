@@ -8,9 +8,10 @@
 
 | 组件 | 远程（2026-09-01 最后提交） | 本地更新版 | 说明 |
 | --- | --- | --- | --- |
-| `update_epg_only.sh` | v8.2.1 | **v8.4.3** | 下载与调度层，新增看门狗误报修复、stat 降级 |
-| `clean_epg_only.py` | v16.2.4 | **v16.4.2** | 多源融合净化层，修 P0 崩溃与逻辑错位 |
-| `epgctl.py` | 无 | **v0.7（新增）** | 调度控制层：观测 / 决策 / 按需触发同步 |
+| `update_epg_only.sh` | v8.2.1 | **v8.5.1** | 下载与调度层，新增看门狗误报修复、stat 降级、国内源优先、路径与超时预算优化 |
+| `clean_epg_only.py` | v16.2.4 | **v16.4.3** | 多源融合净化层，修 P0 崩溃、跨零点与标题清洗 |
+| `epgctl.py` | 无 | **v0.8（新增）** | 调度控制层：观测 / 决策 / 按需触发同步 |
+| `tests/test_fixes.py` | 无 | 新增 | 11 个单元测试，覆盖跨零点、融合、尝试上限、标题、余量与路径 |
 | `channels.json` | 无 | 新增 | 频道 ID 映射配置 |
 | `epg_state.json` | 无 | 新增（运行时） | 控制层状态文件 |
 | `epg_sync.log` | 无 | 新增（运行时） | 同步日志 |
@@ -69,6 +70,32 @@ crontab（每 2 小时）→ epgctl.py doctor（决策 / 心跳 / 余量）
 - **`epgctl.py` v0.5 → v0.6**：同步超时（900s）原用 `subprocess.run(timeout=)`，超时只对直接子 shell 发 SIGKILL——shell 的 EXIT trap 捕获不到，内部后台 `python3`/`curl` 变孤儿延迟写盘却不发 SIGHUP，造成"磁盘已更新、rtp2httpd 内存仍旧数据"。现改为 `Popen + start_new_session` 建独立进程组，超时梯度终止整组（TERM 宽限 3s → KILL），与 shell 侧 `kill_orphans` 同策略。实测嵌套子进程可被完整回收，重复调用幂等。
 - **`clean_epg_only.py` v16.4.1 → v16.4.2**：`parse_epg_time` 的"仅日期"兜底原补 `"0000"` 只得 12 位，`datetime` 构造对空串 `int("")` 抛 `ValueError` 被吞，分支永远返回 `None`。现补 6 个 0 凑满 14 位，8 位纯日期（如 `20260827`）正确解析为当日 `00:00:00`。实测 8/12/14 位及 `+0800`/`Z` 时区全部兼容无回归。
 - **`epgctl.py` v0.6 → v0.7**：state 的 `baseline.progs`/`baseline.coverage` 内部类型未校验——合法 JSON 里若为字符串，`median()` 与大小比较抛 `TypeError`，`doctor` 以 rc=1 退出且写不出状态。新增 `_sanitize_baseline()`，在 `load_state` 唯一入口与 `baseline_deviation` 就地双重清洗，非数字样本（含 `bool`）一律丢弃。实测字符串/混合/非 dict/bool 五种损坏形态全部安全降级。
+
+### 2026-12-13 国内化改造（Gitee 版，`update_epg_only.sh` v8.4.3 → v8.5.0）
+
+仓库迁至 [Gitee](https://gitee.com/fnshiwu/openwrt-epg-sync)，数据源与文档按国内网络环境改造：
+
+- **数据源国内优先**：原 3 个源中 2 个是 `raw.githubusercontent.com`，国内直连常不通、需靠 gh-proxy 代理（本身也不稳）。现每个源改为"国内直连主源 → 国内备源 → GitHub 原源"的 URL 列表，`smart_download` 顺序尝试、任一成功即停：源 A 用 112114 主站 + 163189/loc.cc CDN；源 B 用 fanmingming 国内域名优先；源 C 用 taksssss 的 Gitee 51zmt 镜像优先。实测 112114 主站 / 163189 / Gitee 镜像均 HTTP 200 可达。
+- **代理精准化**：gh-proxy 等镜像只对 `raw.githubusercontent.com` 地址追加，国内源不再白等每个镜像 8s 超时；国内源与 GitHub raw 直连分别设 12s/10s 连接超时，尽快切换下一个地址。
+- **可覆盖 + 一键回滚**：`EPG_SRC_A/B/C` 环境变量可整串替换任意源（空格分隔多 URL）；`EPG_SOURCE_MODE=github` 恢复 12-04 版纯 GitHub 源。
+- **文档 Gitee 化**：README 的 clone 地址、徽章、作者链接、鸣谢源全部改为 Gitee/国内源，新增国内网络下的源切换 FAQ 与回滚开关说明。
+
+### 2026-12-23 融合优化（v8.5.1 / v16.4.3 / epgctl v0.8，GitHub 与 Gitee 同步）
+
+吸收另一轮独立优化成果，叠加在国内版之上，完整保留国内源列表与 `EPG_SOURCE_MODE` 回滚开关；新增 `tests/test_fixes.py`（11 个用例，融合前在当前版上 7 FAIL + 2 ERROR，融合后 11/11 通过）：
+
+- **`clean_epg_only.py` v16.4.2 → v16.4.3**：
+  - `[FIX-M1]` 标题清洗尾部数字规则收敛为合法 8 位日期，不再误伤 "Formula 1" / "阿波罗 13" / "巅峰对决2026" 等正常标题。
+  - `[FIX-M2]` 跨零点节目保留：开始于窗口前一天、结束于窗口内的节目纳入窗口。
+  - `[FIX-M3]` `merge_pools` 取消按天切分改全时段连续合并，`occupied` 只记更高层区间，修复跨零点重叠判定失效与同层节目被误删。
+- **`epgctl.py` v0.7 → v0.8**：
+  - `[FIX-M4]` `TARGET` 兼容 `TARGET_EPG_PATH`，与 shell 侧路径优先级一致。
+  - `[FIX-M5]` `scan()` 的 `remain_hours` 改用各频道真实最晚结束时间的 `median_low`，避免单个超长频道掩盖其他频道断更（实测 40.0h → 4.0h）。
+  - `[FIX-M6]` `cmd_doctor` 每日尝试上限：产出可用即停手，余量低时每天只告警一次，仅产出不可用时才越上限重试。
+- **`update_epg_only.sh` v8.5.0 → v8.5.1**：
+  - `[FIX-M7]` `EPG_TARGET` 兼容 `TARGET_EPG_PATH`，`OUTPUT_DIR` 从输出路径自动推导挂载点（`/mnt/<盘>` 或所在目录，可用 `EPG_MOUNT` 覆盖）。
+  - `[FIX-M8]` `smart_download` 关闭 curl 重试（`_retry=0`），失败直接切下一个 URL/镜像，避免多 URL 累加耗时超过看门狗。
+  - `[FIX-M9]` 持锁后清理上次被强杀残留的 `$EPG_TARGET.tmp.*`。
 
 ---
 

@@ -1,6 +1,20 @@
 #!/bin/sh
 # ============================================================
-# 多源 EPG 安全下载与调度脚本 (OpenWrt 极简生产版 v8.4.3)
+# 多源 EPG 安全下载与调度脚本 (OpenWrt 极简生产版 v8.5.1 · Gitee 国内版)
+# ------------------------------------------------------------
+# v8.5.1 融合优化（[FIX-M7/M8/M9]）：
+#   M7  输出路径 EPG_TARGET > TARGET_EPG_PATH > 默认，OUTPUT_DIR 自动推导挂载点
+#       （/mnt/<盘> 或所在目录，可用 EPG_MOUNT 覆盖），与 epgctl.py 一致。
+#   M8  smart_download 关闭 curl 重试（_retry=0），失败直接换下一地址/镜像，
+#       避免多 URL 累加耗时超过看门狗 DOWNLOAD_TIMEOUT_SEC。
+#   M9  持锁后清理上次被强杀残留的 $EPG_TARGET.tmp.*。
+# ------------------------------------------------------------
+# v8.5.0 国内化改动（Gitee 版）：
+#   D1  三个数据源改为"国内直连主源 → 国内备源 → GitHub 原源"的 URL 列表，
+#       smart_download 顺序尝试、任一成功即停；可用 EPG_SRC_A/B/C 环境变量整体覆盖。
+#   D2  代理镜像只对 raw.githubusercontent.com 追加，国内源不再白等镜像超时。
+#   D3  新增 EPG_SOURCE_MODE=github 一键回滚到 12-04 版纯 GitHub 源。
+#   D4  Gitee 化：发布仓库迁至 gitee.com/fnshiwu/openwrt-epg-sync。
 # ------------------------------------------------------------
 # 基于 v8.2.2 修复。修复原则（保证无人值守平稳运行）：
 #   1. 只增不减 —— 不新增会让"原本成功的任务"变成失败的判定门槛
@@ -70,9 +84,15 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # ================= 配置区 =================
 PERSIST_DIR="/root/iptv"
-OUTPUT_DIR="/mnt/sda1"
 LOG_FILE="$PERSIST_DIR/epg_sync.log"
-EPG_TARGET="$OUTPUT_DIR/epg_mini.xml"
+# [FIX-M7] 输出路径：EPG_TARGET > TARGET_EPG_PATH > 默认值（与 epgctl.py 一致）
+EPG_TARGET="${EPG_TARGET:-${TARGET_EPG_PATH:-/mnt/sda1/epg_mini.xml}}"
+# 必须已挂载的目录：/mnt/<盘>/... 取 /mnt/<盘>，其他路径取所在目录；可用 EPG_MOUNT 指定
+case "$EPG_TARGET" in
+    /mnt/*/*) _rest="${EPG_TARGET#/mnt/}"; _default_mount="/mnt/${_rest%%/*}" ;;
+    *) _default_mount=$(dirname "$EPG_TARGET") ;;
+esac
+OUTPUT_DIR="${EPG_MOUNT:-$_default_mount}"
 WORKDIR="/tmp/epg_work"
 LOCKFILE="/tmp/.epg_sync.lock"
 
@@ -105,6 +125,27 @@ EPG_FIX_PERM="${EPG_FIX_PERM:-0}"
 #   auto = 仅在非终端（cron/服务）场景归档；0 = 永不归档；1 = 总是归档
 EPG_LOG_STDERR="${EPG_LOG_STDERR:-auto}"
 # ==========================================
+
+# ---------------- EPG 数据源（国内优先，可整体覆盖）----------------
+# [FIX-CN] 每个源是一串空格分隔的 URL，按书写顺序尝试，任一成功即停。
+# 排序原则：国内直连主源 → 国内备源 → GitHub 原源（末位兜底）。
+# 覆盖方式：设置同名环境变量即可整串替换，例如只想用某源：
+#   export EPG_SRC_B="https://your-domain/e.xml"
+# 想恢复 12-04 版纯 GitHub 源的旧行为，改下方 EPG_SOURCE_MODE=github。
+#
+# 源 A（112114 系，gzip）：原站 + 两个国内 CDN 转发（实测均可达）
+EPG_SRC_A="${EPG_SRC_A:-http://epg.112114.xyz/pp.xml.gz https://epg.163189.xyz/pp.xml.gz https://epg.cdn.loc.cc/xml}"
+# 源 B（fanmingming 系）：国内域名优先，GitHub raw 兜底
+EPG_SRC_B="${EPG_SRC_B:-https://live.fanmingming.com/e.xml https://live.fanmingming.cn/e.xml https://raw.githubusercontent.com/fanmingming/live/main/e.xml}"
+# 源 C（CCSH/IPTV 系）：Gitee 国内镜像优先，GitHub raw 兜底
+EPG_SRC_C="${EPG_SRC_C:-https://gitee.com/taksssss/tv/raw/main/epg/51zmt.xml.gz http://epg.51zmt.top:8000/e.xml.gz https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml}"
+
+# 回滚开关：设为 github 则三个源恢复为 12-04 版原始 URL（国内不可达时的应急路径）
+EPG_SOURCE_MODE="${EPG_SOURCE_MODE:-cn}"
+if [ "$EPG_SOURCE_MODE" = "github" ]; then
+    EPG_SRC_B="https://raw.githubusercontent.com/fanmingming/live/main/e.xml"
+    EPG_SRC_C="https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml"
+fi
 
 CHILD_PIDS=""
 TIMEOUT_WATCHER_PID=""
@@ -329,26 +370,46 @@ verify_file_validity() {
 }
 
 smart_download() {
-    _raw_url="$1"; _out_filename="$2"; _min_size="${3:-1024}"; _use_mirror="${4:-0}"
-    _ua="OpenWrt-EPG-Sync/8.4.3"
+    # [FIX-CN] 第一个参数支持空格分隔的多个 URL，按书写顺序逐个尝试：
+    #   国内直连源在前，GitHub raw 末位兜底 —— 任一成功即停，全失败才判该源丢失。
+    _raw_urls="$1"; _out_filename="$2"; _min_size="${3:-1024}"; _use_mirror="${4:-0}"
+    _ua="OpenWrt-EPG-Sync/8.5.1"
     _target_path="${WORKDIR}/${_out_filename}"
     _tmp_file="${_target_path}.tmp"
 
     rm -f "$_tmp_file" 2>/dev/null
-    _urls="$_raw_url"
+    _urls="$_raw_urls"
 
-    if [ "$_use_mirror" -eq 1 ] && [ "${_raw_url#https://}" != "$_raw_url" ]; then
-        for _m in https://gh-proxy.com/ https://ghproxy.net/ https://ghfile.geekertao.top/; do
-            _urls="$_urls ${_m}${_raw_url#https://}"
+    # [FIX-CN] 代理镜像只对 GitHub raw 追加：国内源本身直连可达，若也加代理会
+    # 白等每个镜像 8s 超时才轮到下一个源。逐 URL 判断，保持"原地址优先、镜像其后"。
+    if [ "$_use_mirror" -eq 1 ]; then
+        _expanded=""
+        for _u in $_raw_urls; do
+            _expanded="$_expanded $_u"
+            case "$_u" in
+                https://raw.githubusercontent.com/*)
+                    for _m in https://gh-proxy.com/ https://ghproxy.net/ https://ghfile.geekertao.top/; do
+                        _expanded="$_expanded ${_m}${_u#https://}"
+                    done
+                    ;;
+            esac
         done
+        _urls="$_expanded"
     fi
 
     for _try_url in $_urls; do
+        # [FIX-M8] 不重试（_retry=0）：失败直接切下一个 URL / 镜像。
+        # 多 URL 列表下每个地址若再重试一次，累加耗时可能超过看门狗 DOWNLOAD_TIMEOUT_SEC，
+        # 导致后面的镜像/备源根本轮不到。
         case "$_try_url" in
             *gh-proxy.com*|*ghproxy.net*|*geekertao*)
-                _conn_timeout=8; _max_time=60; _retry=1 ;;
+                _conn_timeout=8; _max_time=60; _retry=0 ;;
+            raw.githubusercontent.com/*|*raw.githubusercontent.com*)
+                # GitHub raw 直连在国内常超时，缩短连接等待，尽快让位给镜像
+                _conn_timeout=10; _max_time=90; _retry=0 ;;
             *)
-                _conn_timeout=15; _max_time=120; _retry=2 ;;
+                # 国内源：直连快，失败也应快速切换到下一个地址
+                _conn_timeout=12; _max_time=90; _retry=0 ;;
         esac
 
         # $CURL_MAXFS_OPTS 无引号展开：curl 不支持 --max-filesize 时为空，自动消失
@@ -483,9 +544,12 @@ main() {
             ;;
     esac
 
+    # [FIX-M9] 清理上次被强杀时残留的临时文件（此时已持锁，可安全清理）
+    rm -f "$EPG_TARGET".tmp.* 2>/dev/null || true
+
     cleanup_workdir
     log "--------------------------------------------------"
-    log "📥 开始多源 EPG 同步流 (v8.4.3)..."
+    log "📥 开始多源 EPG 同步流 (v8.5.1 国内版)..."
     log "--------------------------------------------------"
 
     # 注意每处结尾的 200>&- ：flock 锁绑定的是"打开文件描述"而非进程，
@@ -493,11 +557,13 @@ main() {
     # curl 的孙进程等），即使主脚本早已退出锁也不会释放 —— 之后每次运行都会命中
     # "已有任务在运行"而静默退出，表现为 EPG 从此不再更新（已实测复现）。
     # 锁的目的是防主脚本并发，后台任务无需持锁，故一律关闭。
-    smart_download "http://epg.112114.xyz/pp.xml.gz" "$SRC_A" 10240 0 200>&- &
+    # [FIX-CN] 多 URL 顺序尝试：国内直连优先，GitHub raw 末位；_use_mirror=1
+    # 让 raw.githubusercontent.com 地址自动追加 gh-proxy 镜像（国内源不加，避免空等）
+    smart_download "$EPG_SRC_A" "$SRC_A" 10240 1 200>&- &
     CHILD_PIDS="$CHILD_PIDS $!"
-    smart_download "https://raw.githubusercontent.com/fanmingming/live/main/e.xml" "$SRC_B" 51200 1 200>&- &
+    smart_download "$EPG_SRC_B" "$SRC_B" 51200 1 200>&- &
     CHILD_PIDS="$CHILD_PIDS $!"
-    smart_download "https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml" "$SRC_C" 51200 1 200>&- &
+    smart_download "$EPG_SRC_C" "$SRC_C" 51200 1 200>&- &
     CHILD_PIDS="$CHILD_PIDS $!"
 
     _download_pids="$CHILD_PIDS"

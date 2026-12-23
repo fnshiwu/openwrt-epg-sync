@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.4.2 (稳定性修复版)
+EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.4.3 (稳定性修复版)
 =================================================================================
 
+v16.4.3（融合优化 [FIX-M1/M2/M3]，配套 tests/test_fixes.py）：
+  · M1 标题清洗尾部数字规则收敛为合法 8 位日期，不再误伤 "Formula 1" /
+    "阿波罗 13" / "巅峰对决2026" 等纯数字或年份结尾的正常标题。
+  · M2 跨零点节目保留：开始于窗口前一天、结束于窗口内的节目纳入窗口。
+  · M3 merge_pools 取消按天切分改全时段连续合并，occupied 只记更高层区间，
+    修复跨零点重叠判定失效与同层节目被误删。
 v16.4.2（事后审计 low 修复，详见 openwrt-epg-sync-审计报告.md L3）：
   · parse_epg_time 的"仅日期"兜底原补 "0000" 只得 12 位，datetime 构造对空串
     int("") 抛 ValueError 被吞，该分支永远返回 None；现补 6 个 0 凑满 14 位，
@@ -125,7 +131,9 @@ DEFAULT_CHANNELS = {
 # [FIX-P1-5] 标题清洗：全部改为"尾部锚定"或"带位置约束"，不再无差别删除
 #            任意位置的 4-8 位数字。
 #   · 保护 "1818黄金眼" / "12306服务台" / "1080P影院" / "007"（数字在开头或中间）
-#   · 新增对 1-3 位集数的清理（原注释声称要做、实际未覆盖）
+#   · [FIX-M1] 尾部数字规则收敛为"合法 8 位日期"，不再无差别删 4-8 位纯数字或
+#     "空格/横线 + 1-3 位数字" —— 否则 "Formula 1" / "阿波罗 13" / "巅峰对决2026"
+#     等正常标题会被误伤；仍保留集数/日期后缀的精确清理。
 #   · 清理结果若为空则回退原值（见 process_source_file），确保"只增不减"
 # ---------------------------------------------------------------------
 TITLE_CLEAN_REGEX = re.compile(
@@ -133,8 +141,7 @@ TITLE_CLEAN_REGEX = re.compile(
     r'|[-–—]\s*\d{4}\s*[-–—]\s*\d{1,2}\s*$'                   # -2026-08（尾部）
     r'|[（(]\s*(?:第)?\s*\d{1,3}\s*(?:[集期回])?\s*[)）]\s*$'   # (12) / （第8期）（尾部）
     r'|第\s*\d{1,3}\s*[集期回]\s*$'                             # 第25集（尾部）
-    r'|(?<=[^\d])\d{4,8}\s*$'                                 # 尾部 4-8 位纯数字（如 剧场2023）
-    r'|[\s\-]\s*\d{1,3}\s*$'                                  # 空格/横线 + 1-3 位数字（尾部）
+    r'|(?<=[^\d])20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\s*$'  # 尾部 8 位日期
 )
 SUFFIX_CLEAN_REGEX = re.compile(r'(?i)\s*4K|\s*HD|高清|超清|SDR|HDR|[\s\-_\[\]()（）]')
 CCTV_CLEAN_REGEX = re.compile(r'^CCTV-?(\d{1,2})(\+|PLUS|＋)?', re.IGNORECASE)
@@ -484,6 +491,7 @@ def process_source_file(filename: str, valid_dates: frozenset, needed_ch: frozen
 
     is_a = (filename == FILE_A)
     is_b = (filename == BASE_SOURCE)
+    window_start = datetime.combine(min(valid_dates), datetime.min.time())
 
     local_map = {}
     pool = {}
@@ -538,7 +546,13 @@ def process_source_file(filename: str, valid_dates: frozenset, needed_ch: frozen
                     # 旧实现用源字符串前 8 位，既不支持 ISO 格式，
                     # 也会按源时区日期筛掉窗口内的跨时区节目。
                     dt_start = parse_epg_time(elem.get('start', ''))
-                    if dt_start is not None and dt_start.date() in valid_dates:
+                    # [FIX-M2] 跨零点节目：开始于窗口前一天、结束于窗口内的也要保留
+                    dt_stop = parse_epg_time(elem.get('stop', ''))
+                    crosses_in = (
+                        dt_start is not None and dt_stop is not None
+                        and window_start - timedelta(days=1) <= dt_start < window_start < dt_stop
+                    )
+                    if dt_start is not None and (dt_start.date() in valid_dates or crosses_in):
                         title, fallback = '', ''
                         for child in elem:
                             if _localname(child.tag) != 'title' or not child.text:
@@ -587,7 +601,7 @@ def process_source_file(filename: str, valid_dates: frozenset, needed_ch: frozen
                             prio = 1 if is_b else (2 if is_a else 3)
                             pool.setdefault(clean_id, []).append({
                                 "start": dt_start,
-                                "stop": parse_epg_time(elem.get('stop', '')),
+                                "stop": dt_stop,
                                 "title": title,
                                 "prio": prio
                             })
@@ -654,43 +668,37 @@ def merge_pools(pools: list):
         for ch_id, progs in pool.items():
             merged.setdefault(ch_id, []).extend(progs)
 
+    # [FIX-M3] 取消按天切分，改为全时段连续合并：
+    #   旧实现按 start.date() 分桶，导致跨零点的高优先级节目无法压制次日凌晨的低优先级重叠；
+    #   且同层内重叠被 _interval_free 直接丢弃（同层本应共存，由写盘阶段裁剪异常长 stop）。
     result = {}
     for ch_id, progs in merged.items():
-        by_date = {}
-        for p in progs:
-            by_date.setdefault(p["start"].date(), []).append(p)
+        if STRICT_PRIORITY:
+            # 回滚模式：每天只保留最高优先级（序号最小）那一层作为候选
+            best = {}
+            for p in progs:
+                day = p["start"].date()
+                best[day] = min(best.get(day, p["prio"]), p["prio"])
+            progs = [p for p in progs if p["prio"] == best[p["start"].date()]]
 
+        # 按优先级分层：只给更高层让位；同层内的重叠由写盘阶段按下一条起点裁剪
         filtered = []
-        for day_progs in by_date.values():
-            # 按优先级分层，低序号(高优先级)先铺
-            layers = {}
-            for p in day_progs:
-                layers.setdefault(p["prio"], []).append(p)
-
-            seen = set()
-            if STRICT_PRIORITY:
-                # 回滚模式：与 v16.2.5 完全一致 —— 只用最高优先级（序号最小）那一层
-                for p in layers[min(layers)]:
-                    key = (p["start"], p["title"])
-                    if key not in seen:
-                        seen.add(key)
-                        filtered.append(p)
-            else:
-                occupied = []              # 已占用区间，按起点升序
-                for prio in sorted(layers):
-                    for p in sorted(layers[prio], key=lambda x: x["start"]):
-                        s = p["start"]
-                        e = _effective_stop(p)
-                        if e <= s:
-                            e = s + timedelta(minutes=5)
-                        if not _interval_free(occupied, s, e):
-                            continue       # 与更高优先级时段重叠 -> 让位
-                        key = (s, p["title"])
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        bisect.insort(occupied, (s, e))
-                        filtered.append(p)
+        occupied = []                  # 更高层占用的区间：升序、互不重叠
+        for prio in sorted({p["prio"] for p in progs}):
+            layer = []
+            starts = set()
+            for p in sorted((x for x in progs if x["prio"] == prio), key=lambda x: x["start"]):
+                if p["start"] in starts:
+                    continue           # 同层同一起点只取第一条
+                if _interval_free(occupied, p["start"], _effective_stop(p)):
+                    starts.add(p["start"])
+                    layer.append(p)
+            for i, p in enumerate(layer):
+                end = _effective_stop(p)
+                if i + 1 < len(layer):
+                    end = min(end, layer[i + 1]["start"])   # 异常长的 stop 不挡住后续时段
+                bisect.insort(occupied, (p["start"], end))
+            filtered.extend(layer)
 
         filtered.sort(key=lambda x: x["start"])
         result[ch_id] = filtered
@@ -738,7 +746,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
         with open(tmp_path, 'w', encoding='utf-8', buffering=8192) as f:
             f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-            f.write('<tv generator-info-name="EPG-Combiner v16.4.2" source-info-name="Multi-Source Fusion">\n')
+            f.write('<tv generator-info-name="EPG-Combiner v16.4.3" source-info-name="Multi-Source Fusion">\n')
 
             for ch_id in sorted_ch:
                 safe_ch = safe_names[ch_id]
@@ -810,7 +818,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
 def main():
     start_time = time.time()
-    log("EPG 净化与融合引擎启动 (v16.4.2 稳定性修复版)")
+    log("EPG 净化与融合引擎启动 (v16.4.3 稳定性修复版)")
 
     now_dt = datetime.now()
     if now_dt.year < 2020 or now_dt.year > 2099:

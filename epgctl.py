@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-epgctl.py —— EPG 调度控制层 v0.7
+epgctl.py —— EPG 调度控制层 v0.8
 
 变更：
+  v0.8（融合优化 [FIX-M4/M5/M6]，配套 tests/test_fixes.py）
+   13. [M4] TARGET 兼容 TARGET_EPG_PATH（优先级 EPG_TARGET > TARGET_EPG_PATH > 默认），
+       与 shell 侧路径规则一致。
+   14. [M5] scan() 的 remain_hours 改用各频道真实最晚结束时间的 median_low，
+       避免单个超长频道掩盖其他频道断更。
+   15. [M6] cmd_doctor 每日尝试上限：产出可用即停手，余量低时每天只告警一次；
+       仅产出不可用时才越上限重试。
   v0.7（事后审计 low，详见 openwrt-epg-sync-审计报告.md L4）
    12. [P2] state 的 baseline.progs/coverage 内部类型未校验：合法 JSON 里若为
        字符串/混合类型，median() 与大小比较抛 TypeError，doctor 以 rc=1 退出
@@ -72,13 +79,15 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
-from statistics import median
+from statistics import median, median_low
 
 # ---------------- 配置（均可用环境变量覆盖） ----------------
 # 产出的 programme 时间戳恒为 +0800，判定时区必须与之对齐，否则余量会整体差 8 小时
 TZ = timezone(timedelta(hours=8))
 
-TARGET = os.environ.get("EPG_TARGET", "/mnt/sda1/epg_mini.xml")
+# [FIX-M4] 与 shell 侧路径优先级一致：EPG_TARGET > TARGET_EPG_PATH > 默认值
+TARGET = (os.environ.get("EPG_TARGET") or os.environ.get("TARGET_EPG_PATH")
+          or "/mnt/sda1/epg_mini.xml")
 STATE_PATH = os.environ.get("EPG_STATE", "/root/iptv/epg_state.json")
 LOG_PATH = os.environ.get("EPG_LOG", "/root/iptv/epg_sync.log")
 SYNC_CMD = os.environ.get("EPG_SYNC_CMD", "/root/iptv/update_epg_only.sh")
@@ -163,6 +172,7 @@ def scan(path: str) -> dict:
     progs = 0
     ch_all, ch_real = set(), set()
     t_min = t_max = None
+    ch_end = {}                           # [FIX-M5] 各频道真实节目的最晚结束时间
     for m in _PROG_RE.finditer(data):
         s, e, ch, title = m.group(1), m.group(2), m.group(3), m.group(4)
         ch_all.add(ch)
@@ -170,6 +180,8 @@ def scan(path: str) -> dict:
             continue
         progs += 1
         ch_real.add(ch)
+        if ch not in ch_end or e > ch_end[ch]:
+            ch_end[ch] = e
         if t_min is None or s < t_min:
             t_min = s
         if t_max is None or e > t_max:
@@ -189,7 +201,9 @@ def scan(path: str) -> dict:
     else:
         end = _stamp(t_max)
         info.update(window_start=_fmt(_stamp(t_min)), window_end=_fmt(end),
-                    remain_hours=max(0.0, (end - _now()).total_seconds() / 3600.0))
+                    # [FIX-M5] 用各频道最晚结束时间的低中位数，避免单个超长频道掩盖其他频道断更
+                    remain_hours=max(0.0, (_stamp(median_low(ch_end.values())) - _now())
+                                     .total_seconds() / 3600.0))
     return info
 
 
@@ -557,15 +571,23 @@ def cmd_doctor(_args):
         need_sync = True
         reasons.append(f"今日尚无成功产出（已过 {DAILY_DUE_HOUR}:00）")
 
-    # 每日尝试次数：源若真的挂了，一天重试 4 次足够覆盖瞬时故障，再多就是骚扰。
-    # 越过上限后只在余量跌破告警线时才再出手 —— 那时"必须试"压过"别烦源"。
+    # [FIX-M6] 每日尝试次数：源若真的挂了，一天重试 4 次足够覆盖瞬时故障，再多就是骚扰。
+    # 只有产出不可用时才越过上限；仅余量偏低时照常停手，避免整晚反复同步和告警。
     today = _now().strftime("%F")
     if st.get("attempts_date") != today:
         st["attempts_date"], st["attempts"] = today, 0
         save_state(st)
-    if need_sync and st.get("attempts", 0) >= MAX_ATTEMPTS_PER_DAY and remain >= REMAIN_ALERT_HOURS:
-        log(f"⏳ [ctl] 今日已尝试 {st['attempts']} 次（上限 {MAX_ATTEMPTS_PER_DAY}），"
-            f"余量 {remain:.1f}h 尚可，停止重试")
+    if need_sync and st.get("attempts", 0) >= MAX_ATTEMPTS_PER_DAY and st.get("ok"):
+        msg = (f"今日已尝试 {st['attempts']} 次（上限 {MAX_ATTEMPTS_PER_DAY}），"
+               f"余量 {remain:.1f}h，停止重试")
+        # 余量过低仍要让人知道，但每天只告警一次
+        if remain < REMAIN_ALERT_HOURS and st.get("cap_alert_date") != today:
+            alert(msg)
+            st["cap_alert_date"] = today
+            save_state(st)
+            rc = 1
+        else:
+            log(f"⏳ [ctl] {msg}")
         need_sync = False
         skipped = True
 

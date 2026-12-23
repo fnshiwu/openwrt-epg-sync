@@ -5,6 +5,9 @@
 
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-OpenWrt-blue.svg?style=flat-square)](https://openwrt.org/)
+[![Gitee](https://img.shields.io/badge/repo-Gitee-red.svg?style=flat-square)](https://gitee.com/fnshiwu/openwrt-epg-sync)
+
+> 🇨🇳 **国内版**：仓库托管在 Gitee，数据源默认走国内可直连地址，无需 GitHub 代理即可使用。原 GitHub 源保留为末位兜底，可用 `EPG_SOURCE_MODE=github` 一键切回。
 
 ---
 
@@ -24,7 +27,7 @@ crontab（每 2 小时）
 
 > 控制层只做决策，不接管发布流程；即使 `epgctl.py` 出错，原有下载/融合流程仍可独立工作。
 
-版本：`epgctl.py` v0.7 · `update_epg_only.sh` v8.4.3 · `clean_epg_only.py` v16.4.2
+版本：`epgctl.py` v0.8 · `update_epg_only.sh` v8.5.1（Gitee 国内版） · `clean_epg_only.py` v16.4.3
 完整演进见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
@@ -60,13 +63,16 @@ opkg install coreutils-stat coreutils-timeout
 
 ```bash
 cd /tmp
-git clone https://github.com/fnshiwu/openwrt-epg-sync.git
+git clone https://gitee.com/fnshiwu/openwrt-epg-sync.git
 mkdir -p /root/iptv
 cp openwrt-epg-sync/{epgctl.py,update_epg_only.sh,clean_epg_only.py,channels.json} /root/iptv/
 chmod +x /root/iptv/*.py /root/iptv/*.sh
 ```
 
-目标输出路径默认为 `/mnt/sda1/epg_mini.xml`（可由环境变量 `TARGET_EPG_PATH` 覆盖）。
+目标输出路径默认为 `/mnt/sda1/epg_mini.xml`，优先级 `EPG_TARGET` > `TARGET_EPG_PATH` > 默认值（shell 与控制层一致）。
+脚本会检查输出盘是否已挂载：`/mnt/<盘>/...` 检查 `/mnt/<盘>`，其他路径检查所在目录；如挂载点不同，用 `EPG_MOUNT` 指定。
+
+开发测试：`python3 -m unittest discover -s tests -p "test_*.py"`（11 个用例，覆盖跨零点、融合、标题清洗、尝试上限、余量与路径）。
 
 ---
 
@@ -127,6 +133,10 @@ sh /root/iptv/update_epg_only.sh
 | `EPG_LOG_STDERR` | `auto` | stderr 归档策略：`auto` / `0` / `1` |
 | `LOG_KEEP_LINES` | `2000` | 日志保留行数 |
 | `MIN_OUTPUT_BYTES` | `10240` | 输出体积下限（低于只告警，不阻断） |
+| `EPG_SOURCE_MODE` | `cn` | `cn`=国内源优先（默认）；`github`=恢复 12-04 版纯 GitHub 源 |
+| `EPG_SRC_A` / `EPG_SRC_B` / `EPG_SRC_C` | 见脚本 | 整串覆盖对应数据源；空格分隔多个 URL 按顺序尝试，任一成功即停 |
+| `EPG_TARGET` / `TARGET_EPG_PATH` | 见脚本 | 输出文件路径，前者优先；两边脚本与控制层一致 |
+| `EPG_MOUNT` | 自动推导 | 指定必须已挂载的目录（默认从 `EPG_TARGET` 推导） |
 
 ---
 
@@ -134,6 +144,13 @@ sh /root/iptv/update_epg_only.sh
 
 ### `目标文件未发生变化` 但日志显示写入成功
 多半是 BusyBox 缺少 `stat`：脚本两次快照都拿到 `none`，mtime 比较必然落入误报分支。安装 `coreutils-stat` 后重跑即可；EPG 数据本身正常。
+
+### 某个数据源一直下载失败（国内网络）
+默认三个源都是"国内直连 → 国内备源 → GitHub 原源（含代理）"顺序尝试，任一成功即停。若某源全部失败：
+1. 确认日志里该源依次尝试了哪些 URL，判断是否上游临时不可用；
+2. 用环境变量指定你自己的可用地址，例如 `export EPG_SRC_B="https://your-domain/e.xml"`；
+3. 只想少用一个源，把该变量设为空串即可跳过；
+4. 国内源都不可用时可临时 `export EPG_SOURCE_MODE=github` 切回旧路径（会走 gh-proxy 代理，速度不稳定）。
 
 ### Jellyfin 节目单对不上（频道有流没节目）
 M3U 的 `tvg-id` 是数字（如 CCTV1=901），而 EPG 文件 channel id 是频道名（CCTV1）。需修改**源 M3U**（如 `/mnt/sda1/iptv.m3u`）：用 awk 将 `tvg-id="数字"` 换成同行 tvg-name，CCTV 4K 特例改为 "CCTV 4K"，然后重启 rtp2httpd 重新生成 `playlist.m3u`。只改生成后的文件会在重启后回退。
@@ -155,11 +172,11 @@ nft insert rule inet fw4 input ip saddr 172.28.0.0/24 ip daddr 192.168.5.2 tcp d
 
 本项目本身不托管、不修改、不分发任何受版权保护的电视节目流或 EPG 数据。核心功能仅为提供一个自动化的同步与数据转换环境。
 
-感谢以下开源/免费的 EPG 数据源提供者：
+感谢以下开源/免费的 EPG 数据源提供者（默认使用国内可直连地址，GitHub 原源为末位兜底）：
 
-- **112114 EPG** ([epg.112114.xyz](https://epg.112114.xyz/))
-- **Fanmingming EPG** ([GitHub Raw](https://raw.githubusercontent.com/fanmingming/live))
-- **Yang-1989 EPG** ([GitHub Raw](https://raw.githubusercontent.com/Yang-1989/m3u))
+- **112114 EPG** ([epg.112114.xyz](https://epg.112114.xyz/)) — 主站及 163189 / loc.cc 国内 CDN
+- **Fanmingming EPG** ([live.fanmingming.com](https://live.fanmingming.com/e.xml)) — 国内域名优先，[GitHub 原仓库](https://github.com/fanmingming/live) 兜底
+- **51zmt / taksssss EPG** ([Gitee 镜像](https://gitee.com/taksssss/tv/raw/main/epg/51zmt.xml.gz)) — Gitee 国内镜像优先，[CCSH/IPTV GitHub 原仓库](https://github.com/CCSH/IPTV) 兜底
 
 > ⚠️ **免责声明**：请用户遵守所在国家/地区的法律法规及数据源使用条款。本项目对滥用第三方接口导致的 IP 封禁或版权纠纷不承担责任。
 
@@ -171,4 +188,4 @@ MIT License — 见 [LICENSE](LICENSE)。
 
 ## 📡 作者 | Author
 
-GitHub: [@fnshiwu](https://github.com/fnshiwu)
+Gitee: [@fnshiwu](https://gitee.com/fnshiwu) · GitHub: [@fnshiwu](https://github.com/fnshiwu)
