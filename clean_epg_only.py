@@ -12,8 +12,8 @@ v16.4.6（凌晨空档补齐 + 教育频道别名匹配）：
     "中国教育4 / 中国教育电视台4 / CETV-4" 归并到 CETV4、"江苏教育*"
     归并到江苏教育；整源读完后再归并，同名频道有真实节目时优先。
   · [FIX-N3] 垃圾标题补充过滤 "未能提供节目"。
-  · 说明：v16.4.6 原稿同时改写了 merge_pools，与本仓库已通过 11 个单元测试的
-    v16.4.3 融合语义冲突（2 个用例失败），故本版保留 v16.4.3 的 merge_pools。
+  · [FIX-M4] 部分重叠裁剪保留：采用带 _free_part 的 merge_pools，低优先级节目
+    与更高优先级部分重叠时裁剪让位，剩余片段 >=15 分钟则保留，避免整条丢失。
 
 v16.4.3（融合优化 [FIX-M1/M2/M3]，配套 tests/test_fixes.py）：
   · M1 标题清洗尾部数字规则收敛为合法 8 位日期，不再误伤 "Formula 1" /
@@ -488,6 +488,28 @@ def _interval_free(occupied: list, s: datetime, e: datetime) -> bool:
     return True
 
 
+def _free_part(occupied: list, p: dict):
+    """返回 p 让开更高优先级时段后的部分；完全不重叠原样返回，剩余不足 15 分钟返回 None。"""
+    s, e = p["start"], _effective_stop(p)
+    if _interval_free(occupied, s, e):
+        return p
+    parts, cur = [], s
+    for os_, oe_ in occupied:
+        if oe_ <= cur or os_ >= e:
+            continue
+        if os_ > cur:
+            parts.append((cur, os_))
+        cur = max(cur, oe_)
+    if cur < e:
+        parts.append((cur, e))
+    if not parts:
+        return None
+    a, b = max(parts, key=lambda x: x[1] - x[0])
+    if b - a < timedelta(minutes=15):
+        return None
+    return dict(p, start=a, stop=b)
+
+
 def _is_keyword_candidate(name: str) -> bool:
     """[FIX-N2] 是否为教育频道关键词候选（含上游改名变体）。"""
     return any(p.search(name) for p in KEYWORD_CHANNELS.values())
@@ -705,9 +727,6 @@ def merge_pools(pools: list):
         for ch_id, progs in pool.items():
             merged.setdefault(ch_id, []).extend(progs)
 
-    # [FIX-M3] 取消按天切分，改为全时段连续合并：
-    #   旧实现按 start.date() 分桶，导致跨零点的高优先级节目无法压制次日凌晨的低优先级重叠；
-    #   且同层内重叠被 _interval_free 直接丢弃（同层本应共存，由写盘阶段裁剪异常长 stop）。
     result = {}
     for ch_id, progs in merged.items():
         if STRICT_PRIORITY:
@@ -718,18 +737,20 @@ def merge_pools(pools: list):
                 best[day] = min(best.get(day, p["prio"]), p["prio"])
             progs = [p for p in progs if p["prio"] == best[p["start"].date()]]
 
-        # 按优先级分层：只给更高层让位；同层内的重叠由写盘阶段按下一条起点裁剪
+        # [FIX-M3/M4] 按优先级分层：低层给更高层让位，部分重叠由 _free_part 裁剪
+        # 保留 >=15 分钟的剩余片段；同层内的重叠由写盘阶段按下一条起点裁剪
         filtered = []
         occupied = []                  # 更高层占用的区间：升序、互不重叠
         for prio in sorted({p["prio"] for p in progs}):
             layer = []
             starts = set()
             for p in sorted((x for x in progs if x["prio"] == prio), key=lambda x: x["start"]):
-                if p["start"] in starts:
+                p = _free_part(occupied, p)
+                if p is None or p["start"] in starts:
                     continue           # 同层同一起点只取第一条
-                if _interval_free(occupied, p["start"], _effective_stop(p)):
-                    starts.add(p["start"])
-                    layer.append(p)
+                starts.add(p["start"])
+                layer.append(p)
+            layer.sort(key=lambda x: x["start"])
             for i, p in enumerate(layer):
                 end = _effective_stop(p)
                 if i + 1 < len(layer):
