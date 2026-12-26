@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | `update_epg_only.sh` | v8.2.1 | **v8.5.1** | 下载与调度层，新增看门狗误报修复、stat 降级、国内源优先、路径与超时预算优化 |
 | `clean_epg_only.py` | v16.2.4 | **v16.4.6** | 多源融合净化层，修 P0 崩溃、跨零点、标题清洗、凌晨空档与教育频道匹配 |
-| `epgctl.py` | 无 | **v0.8（新增）** | 调度控制层：观测 / 决策 / 按需触发同步 |
+| `epgctl.py` | 无 | **v0.9（新增）** | 调度控制层：观测 / 决策 / 按需触发同步；无产出补跑判定推迟至 12:00 |
 | `tests/test_fixes.py` | 无 | 新增 | 15 个单元测试，覆盖跨零点、部分重叠裁剪、空档网格、频道别名与交错源、标题、尝试上限、余量与路径 |
 | `channels.json` | 无 | 新增 | 频道 ID 映射配置 |
 | `epg_state.json` | 无 | 新增（运行时） | 控制层状态文件 |
@@ -106,7 +106,12 @@ crontab（每 2 小时）→ epgctl.py doctor（决策 / 心跳 / 余量）
 - **`[FIX-N3]` 垃圾标题过滤补充 `未能提供节目`**。
 - **`[FIX-M4]` 部分重叠裁剪保留（最终版）**：采用 v16.4.6 原稿带 `_free_part` 的 `merge_pools`，低优先级节目与更高优先级部分重叠时裁剪让位，剩余片段 ≥15 分钟则保留，避免整条节目丢失；`STRICT_PRIORITY` 仍按 `start.date()` 分天选层。三份上游数据对比实测：带裁剪版真实节目 5701 条 / 占位 202 条，无裁剪版 5677 条 / 占位 221 条（两版均无空档与重叠，无裁剪版丢失的 24 条节目被占位补上，表面正常实际少节目）。
 - **测试同步更新**：采用用户最终版 `openwrt-epg-sync-fixed.zip` 的 `tests/test_fixes.py`（15 个用例），含 `test_partial_day_is_filled`、`test_overlapping_lower_priority_is_clipped`、`test_keyword_channels`、`test_interleaved_source` 与裁剪后的融合预期，**15/15 通过**。
-- **版本号统一**：代码文件头、运行日志、XML `generator-info-name` 与本文档一致 — `update_epg_only.sh` v8.5.1（国内版）、`clean_epg_only.py` v16.4.6、`epgctl.py` v0.8；同时保留已发布的国内源优先与 `EPG_SOURCE_MODE=github` 回滚开关。
+- **版本号统一**：代码文件头、运行日志、XML `generator-info-name` 与本文档一致 — `update_epg_only.sh` v8.5.1（国内版）、`clean_epg_only.py` v16.4.6、`epgctl.py` v0.9；同时保留已发布的国内源优先与 `EPG_SOURCE_MODE=github` 回滚开关。
+
+### 2026-12-26 无产出补跑推迟至 12:00（`epgctl.py` v0.8 → v0.9）
+
+- 实机连续几天观察发现上游数据更新较迟：原先 `DAILY_DUE_HOUR=9`（部分部署用 `EPG_DUE_HOUR=10`），上午过早判定「今日无产出」并补跑，会把尚未更新的旧数据记为「今日已成功产出」，中午后的真正更新反而不触发。
+- 默认 `DAILY_DUE_HOUR` 由 `9` 调整为 `12`，仍可通过 `EPG_DUE_HOUR` 覆盖；`STALE_GAP_HOURS=36`、`REMAIN_SYNC_HOURS=12` 等其余触发条件不变。
 
 ---
 
