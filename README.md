@@ -72,7 +72,7 @@ chmod +x /root/iptv/*.py /root/iptv/*.sh
 目标输出路径默认为 `/mnt/sda1/epg_mini.xml`，优先级 `EPG_TARGET` > `TARGET_EPG_PATH` > 默认值（shell 与控制层一致）。
 脚本会检查输出盘是否已挂载：`/mnt/<盘>/...` 检查 `/mnt/<盘>`，其他路径检查所在目录；如挂载点不同，用 `EPG_MOUNT` 指定。
 
-开发测试：`python3 -m unittest discover -s tests -p "test_*.py"`（11 个用例，覆盖跨零点、融合、标题清洗、尝试上限、余量与路径）。
+开发测试：`python3 -m unittest discover -s tests -p "test_*.py"`（16 个用例，覆盖跨零点、部分重叠裁剪、融合、标题清洗、尝试上限、余量、路径、空档补齐与教育频道别名）。
 
 ---
 
