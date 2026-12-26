@@ -27,7 +27,7 @@ crontab（每 2 小时）
 
 > 控制层只做决策，不接管发布流程；即使 `epgctl.py` 出错，原有下载/融合流程仍可独立工作。
 
-版本：`epgctl.py` v0.8 · `update_epg_only.sh` v8.5.1（Gitee 国内版） · `clean_epg_only.py` v16.4.6
+版本：`epgctl.py` v0.9 · `update_epg_only.sh` v8.5.1（Gitee 国内版） · `clean_epg_only.py` v16.4.6
 完整演进见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
@@ -137,6 +137,7 @@ sh /root/iptv/update_epg_only.sh
 | `EPG_SRC_A` / `EPG_SRC_B` / `EPG_SRC_C` | 见脚本 | 整串覆盖对应数据源；空格分隔多个 URL 按顺序尝试，任一成功即停 |
 | `EPG_TARGET` / `TARGET_EPG_PATH` | 见脚本 | 输出文件路径，前者优先；两边脚本与控制层一致 |
 | `EPG_MOUNT` | 自动推导 | 指定必须已挂载的目录（默认从 `EPG_TARGET` 推导） |
+| `EPG_DUE_HOUR` | `12` | 过了此钟点当日仍无成功产出则补跑（上游更新较迟，默认 12:00；需改时设小时数，如 `10`） |
 
 ---
 
