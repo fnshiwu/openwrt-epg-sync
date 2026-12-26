@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.4.3 (稳定性修复版)
+EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.4.6 (稳定性修复版)
 =================================================================================
+
+v16.4.6（凌晨空档补齐 + 教育频道别名匹配）：
+  · [FIX-N1] 凌晨/时段空档补齐：写盘阶段记录每个频道的真实节目区间，对窗口内
+    （今天与明天）未被覆盖的时段一律按 0/6/12/18 点切段补「精彩节目」占位，
+    修复"凌晨部分频道没有节目单"的问题；此前仅在频道全空时才补占位。
+  · [FIX-N2] 频道关键词匹配：新增 KEYWORD_CHANNELS，把上游改名后的
+    "中国教育4 / 中国教育电视台4 / CETV-4" 归并到 CETV4、"江苏教育*"
+    归并到江苏教育；整源读完后再归并，同名频道有真实节目时优先。
+  · [FIX-N3] 垃圾标题补充过滤 "未能提供节目"。
+  · 说明：v16.4.6 原稿同时改写了 merge_pools，与本仓库已通过 11 个单元测试的
+    v16.4.3 融合语义冲突（2 个用例失败），故本版保留 v16.4.3 的 merge_pools。
 
 v16.4.3（融合优化 [FIX-M1/M2/M3]，配套 tests/test_fixes.py）：
   · M1 标题清洗尾部数字规则收敛为合法 8 位日期，不再误伤 "Formula 1" /
@@ -53,8 +64,8 @@ v16.4.0 改动（纯效率与简洁化，判定门槛与日志关键字一字未
 经复核后【有意保留】的行为：
   · unescape_completely 的多层反转义 —— 源数据常见的双重转义依赖此逻辑修正；
     对已正常解析的文本 html.unescape 是幂等的，不会额外漂移。
-  · 占位节目仅在频道全空时生成 —— 填补"真实频道的时段空隙"属体验增强而非缺陷，
-    会显著改变输出，平稳优先原则下本次不改。
+  · 占位节目生成策略：v16.4.6 起对窗口内所有未覆盖时段补占位（见 FIX-N1），
+    此前仅在频道全空时生成；这是为修复凌晨空窗而有意调整的行为。
 =================================================================================
 """
 
@@ -103,9 +114,8 @@ MIN_PROG_PER_CHANNEL = 2                  # 每频道最低真实节目数（用
 COVERAGE_WARN_RATIO = 0.50                # 覆盖率低于此值：仅告警，仍正常写入
 COVERAGE_FATAL_RATIO = 0.15               # 覆盖率低于此值：判定源已失效，熔断
 
-# 无节目频道的兜底占位：每天 4 段（0/6/12/18 点起，各 6 小时，末段收口至 23:59:59）
+# [FIX-N1] 窗口内未覆盖时段的兜底占位：按 6 小时网格切段（0/6/12/18 点）
 PLACEHOLDER_DAYS = 2
-_PLACEHOLDER_HOURS = (0, 6, 12, 18)
 
 # 注：频道配置路径在运行期动态推导（见 load_config），此处不再保留模块级常量。
 DEFAULT_CHANNELS = {
@@ -152,7 +162,7 @@ CCTV_8K_RE = re.compile(r'^CCTV-?\s*8K', re.IGNORECASE)
 # [FIX-P1-8] "包装/导视/测试" 极易作为正常标题的一部分出现（新闻包装、节目导视、压力测试）。
 #            加前接约束：仅当前一个字符不是汉字时才命中。只减少误剔除，不新增剔除规则。
 GARBAGE_KWS = re.compile(
-    r'片头|片尾|广告|垫片|台呼|收台|串联|无节目'
+    r'片头|片尾|广告|垫片|台呼|收台|串联|无节目|未能提供节目'
     r'|(?<![一-鿿])包装'
     r'|(?<![一-鿿])导视'
     r'|(?<![一-鿿])测试'
@@ -271,6 +281,13 @@ def load_config():
         except Exception as e:
             log(f"[WARN] 创建默认配置失败: {e}")
     return config
+
+
+# [FIX-N2] 只有这两个频道按"包含关键词"匹配（应对上游改名），其他频道仍要求名称一致
+KEYWORD_CHANNELS = {
+    "CETV4": re.compile(r'(?:中国教育(?:电视台)?-?[4四]|CETV-?4)(?![0-9Kk])', re.IGNORECASE),
+    "江苏教育": re.compile(r'江苏教育'),
+}
 
 
 @lru_cache(maxsize=8192)                   # [FIX-P2-17] 频道名集合很小，缓存避免每条节目重复计算
@@ -471,6 +488,26 @@ def _interval_free(occupied: list, s: datetime, e: datetime) -> bool:
     return True
 
 
+def _is_keyword_candidate(name: str) -> bool:
+    """[FIX-N2] 是否为教育频道关键词候选（含上游改名变体）。"""
+    return any(p.search(name) for p in KEYWORD_CHANNELS.values())
+
+
+def _apply_keyword_channels(pool: dict, needed_ch: frozenset, filename: str) -> dict:
+    """[FIX-N2] 整个源读完后再归并（兼容频道声明与节目交错的源）。同名频道有节目时优先。"""
+    for target, pattern in KEYWORD_CHANNELS.items():
+        if target not in needed_ch or target in pool:
+            continue
+        hits = sorted((n for n in pool if n not in needed_ch and pattern.search(n)),
+                      key=lambda n: (len(n), n))
+        if not hits:
+            continue
+        if len(hits) > 1:
+            log(f"[WARN] {filename}: {target} 匹配到多个频道 {hits}，只取 {hits[0]}")
+        pool[target] = pool.pop(hits[0])
+    return {ch: progs for ch, progs in pool.items() if ch in needed_ch}
+
+
 def process_source_file(filename: str, valid_dates: frozenset, needed_ch: frozenset):
     """解析单个源。返回 (节目池, 中断原因)：中断原因为 None 表示完整读取。"""
     path = os.path.join(WORKDIR, filename)
@@ -540,7 +577,7 @@ def process_source_file(filename: str, valid_dates: frozenset, needed_ch: frozen
                     real_name = ch_attr
                 clean_id = clean_suffix(real_name)
 
-                if clean_id in needed_ch:
+                if clean_id in needed_ch or _is_keyword_candidate(clean_id):
                     matched_ch += 1
                     # [FIX-P0-1] 先归一化到本地时间，再按"本地日期"判窗口。
                     # 旧实现用源字符串前 8 位，既不支持 ISO 格式，
@@ -649,7 +686,7 @@ def process_source_file(filename: str, valid_dates: frozenset, needed_ch: frozen
         log(f"[WARN] {filename}: {unmapped_pr}/{count_pr} 条节目未在 <channel> 中找到映射，"
             f"该源可能是 channel/programme 顺序非规范，已退化为按 channel id 匹配")
 
-    return pool, parse_broken
+    return _apply_keyword_channels(pool, needed_ch, filename), parse_broken
 
 
 def merge_pools(pools: list):
@@ -706,12 +743,37 @@ def merge_pools(pools: list):
     return result
 
 
+def _write_programme(f, safe_ch: str, start: datetime, stop: datetime, title: str) -> None:
+    """[FIX-N1] 统一写出一条 programme（真实节目与占位共用）。"""
+    f.write(f'  <programme start="{start.strftime("%Y%m%d%H%M%S +0800")}" '
+            f'stop="{stop.strftime("%Y%m%d%H%M%S +0800")}" channel="{safe_ch}">\n')
+    f.write(f'    <title lang="zh">{escape(title)}</title>\n  </programme>\n')
+
+
+def _gap_segments(spans: list, window_start: datetime):
+    """[FIX-N1] 窗口内未被真实节目覆盖的时段，按 0/6/12/18 点切段。
+
+    spans 为 (start, stop) 列表（naive +0800 时间）；window_start 亦须 naive，
+    否则与 spans 比较会抛 TypeError（now_dt 在 main 中是 +0800 aware）。
+    """
+    end = window_start + timedelta(days=PLACEHOLDER_DAYS)
+    cur = window_start
+    for s, e in sorted(spans) + [(end, end)]:
+        gap_end = min(s, end)
+        while cur < gap_end:
+            boundary = cur.replace(hour=cur.hour // 6 * 6, minute=0, second=0) + timedelta(hours=6)
+            stop = min(boundary, gap_end)
+            yield cur, stop
+            cur = stop
+        cur = max(cur, e)
+
+
 def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, needed_count: int):
     ch_count = len(merged)
     empty_ch = [ch for ch, progs in merged.items() if not progs]
     # 统计可完全在写盘前得出，无需先写一遍文件再判熔断
     real_prog_count = sum(len(v) for v in merged.values())
-    total_prog_count = real_prog_count + len(empty_ch) * len(_PLACEHOLDER_HOURS) * PLACEHOLDER_DAYS
+    filler_count = 0
     ch_with_prog = ch_count - len(empty_ch)
     coverage = (ch_with_prog / needed_count) if needed_count else 1.0
 
@@ -735,7 +797,8 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
         log(f"[WARN][!] 有效频道覆盖率偏低：{ch_with_prog}/{needed_count} ({coverage:.1%}) "
             f"< {COVERAGE_WARN_RATIO:.0%}，EPG 将包含较多“精彩节目”占位，请检查上游源")
 
-    base_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    # [FIX-N1] 去掉 tzinfo：now_dt 由 main 传入 +0800 aware，而节目时间均为 naive
+    window_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
     try:
         target_dir = os.path.dirname(target_path)
         if target_dir:
@@ -746,7 +809,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
         with open(tmp_path, 'w', encoding='utf-8', buffering=8192) as f:
             f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-            f.write('<tv generator-info-name="EPG-Combiner v16.4.3" source-info-name="Multi-Source Fusion">\n')
+            f.write('<tv generator-info-name="EPG-Combiner v16.4.6" source-info-name="Multi-Source Fusion">\n')
 
             for ch_id in sorted_ch:
                 safe_ch = safe_names[ch_id]
@@ -758,19 +821,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
                 progs = merged[ch_id]
                 safe_ch = safe_names[ch_id]
 
-                if not progs:
-                    for offset in range(PLACEHOLDER_DAYS):
-                        day_base = base_start + timedelta(days=offset)
-                        day_end = day_base.replace(hour=23, minute=59, second=59)
-                        for h_start in _PLACEHOLDER_HOURS:
-                            seg_start = day_base.replace(hour=h_start, minute=0, second=0)
-                            # 末段收口到当日 23:59:59，其余为 6 小时整段
-                            seg_stop = min(seg_start + timedelta(hours=6), day_end)
-                            f.write(f'  <programme start="{seg_start.strftime("%Y%m%d%H%M%S +0800")}" '
-                                    f'stop="{seg_stop.strftime("%Y%m%d%H%M%S +0800")}" channel="{safe_ch}">\n')
-                            f.write('    <title lang="zh">精彩节目</title>\n  </programme>\n')
-                    continue
-
+                spans = []
                 n = len(progs)
                 for i, p in enumerate(progs):
                     c_start = p["start"]
@@ -790,10 +841,13 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
                     if final_stop <= c_start:
                         final_stop = c_start + timedelta(minutes=5)
 
-                    safe_title = escape(p["title"])
-                    f.write(f'  <programme start="{c_start.strftime("%Y%m%d%H%M%S +0800")}" '
-                            f'stop="{final_stop.strftime("%Y%m%d%H%M%S +0800")}" channel="{safe_ch}">\n')
-                    f.write(f'    <title lang="zh">{safe_title}</title>\n  </programme>\n')
+                    spans.append((c_start, final_stop))
+                    _write_programme(f, safe_ch, c_start, final_stop, p["title"])
+
+                # [FIX-N1] 今天与明天的时间轴上，没有真实节目的时段一律补占位
+                for seg_start, seg_stop in _gap_segments(spans, window_start):
+                    _write_programme(f, safe_ch, seg_start, seg_stop, "精彩节目")
+                    filler_count += 1
 
             f.write('</tv>\n')
             f.flush()
@@ -802,7 +856,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
         os.replace(tmp_path, target_path)
         file_mb = os.path.getsize(target_path) / (1024 * 1024)
         log(f"[INFO] 原子写入完成: {target_path} ({file_mb:.2f} MB)")
-        log(f"[STAT] {ch_count} 个频道 | 真实节目: {real_prog_count} | 写入总节点(含占位): {total_prog_count}")
+        log(f"[STAT] {ch_count} 个频道 | 真实节目: {real_prog_count} | 写入总节点(含占位): {real_prog_count + filler_count}")
         log(f"[STAT] 有效频道覆盖率: {ch_with_prog}/{needed_count} ({coverage:.1%})")
         return True
 
@@ -818,7 +872,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
 def main():
     start_time = time.time()
-    log("EPG 净化与融合引擎启动 (v16.4.3 稳定性修复版)")
+    log("EPG 净化与融合引擎启动 (v16.4.6 稳定性修复版)")
 
     now_dt = datetime.now()
     if now_dt.year < 2020 or now_dt.year > 2099:
