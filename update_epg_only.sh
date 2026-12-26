@@ -417,6 +417,17 @@ smart_download() {
              --retry "$_retry" --retry-delay 3 --user-agent "$_ua" \
              $CURL_MAXFS_OPTS -o "$_tmp_file" -- "$_try_url" 2>/dev/null; then
 
+            # 部分备源返回 gzip，而目标文件名不带 .gz：先解压再校验
+            case "$_out_filename" in
+                *.gz) ;;
+                *)
+                    if gzip -t < "$_tmp_file" 2>/dev/null; then
+                        gzip -dc < "$_tmp_file" > "${_tmp_file}.plain" 2>/dev/null &&
+                            mv -f "${_tmp_file}.plain" "$_tmp_file"
+                        rm -f "${_tmp_file}.plain" 2>/dev/null
+                    fi ;;
+            esac
+
             if verify_file_validity "$_tmp_file" "$_min_size"; then
                 mv -f "$_tmp_file" "$_target_path"
                 log "✅ $_out_filename 下载完毕"
