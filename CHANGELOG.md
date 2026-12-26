@@ -11,7 +11,7 @@
 | `update_epg_only.sh` | v8.2.1 | **v8.5.1** | 下载与调度层，新增看门狗误报修复、stat 降级、国内源优先、路径与超时预算优化 |
 | `clean_epg_only.py` | v16.2.4 | **v16.4.6** | 多源融合净化层，修 P0 崩溃、跨零点、标题清洗、凌晨空档与教育频道匹配 |
 | `epgctl.py` | 无 | **v0.8（新增）** | 调度控制层：观测 / 决策 / 按需触发同步 |
-| `tests/test_fixes.py` | 无 | 新增 | 16 个单元测试，覆盖跨零点、融合、尝试上限、标题、余量、路径、空档与频道别名 |
+| `tests/test_fixes.py` | 无 | 新增 | 15 个单元测试，覆盖跨零点、部分重叠裁剪、空档网格、频道别名与交错源、标题、尝试上限、余量与路径 |
 | `channels.json` | 无 | 新增 | 频道 ID 映射配置 |
 | `epg_state.json` | 无 | 新增（运行时） | 控制层状态文件 |
 | `epg_sync.log` | 无 | 新增（运行时） | 同步日志 |
@@ -105,7 +105,8 @@ crontab（每 2 小时）→ epgctl.py doctor（决策 / 心跳 / 余量）
 - **`[FIX-N2]` 教育频道关键词匹配**：新增 `KEYWORD_CHANNELS` + `_is_keyword_candidate` + `_apply_keyword_channels`，把上游改名后的 `中国教育4 / 中国教育电视台4 / CETV-4 / 中国教育四` 归并到 `CETV4`、`江苏教育*` 归并到 `江苏教育`；整源读完后再归并，同名目标已有真实节目时优先，多候选告警取最短名。
 - **`[FIX-N3]` 垃圾标题过滤补充 `未能提供节目`**。
 - **`[FIX-M4]` 部分重叠裁剪保留（最终版）**：采用 v16.4.6 原稿带 `_free_part` 的 `merge_pools`，低优先级节目与更高优先级部分重叠时裁剪让位，剩余片段 ≥15 分钟则保留，避免整条节目丢失；`STRICT_PRIORITY` 仍按 `start.date()` 分天选层。三份上游数据对比实测：带裁剪版真实节目 5701 条 / 占位 202 条，无裁剪版 5677 条 / 占位 221 条（两版均无空档与重叠，无裁剪版丢失的 24 条节目被占位补上，表面正常实际少节目）。
-- **测试同步更新**：`tests/test_fixes.py` 的 `test_lower_priority_yields_and_fills` 与 `test_strict_cross_midnight` 预期随裁剪语义调整，保留 5 个新增用例，总计 **16/16 通过**。
+- **测试同步更新**：采用用户最终版 `openwrt-epg-sync-fixed.zip` 的 `tests/test_fixes.py`（15 个用例），含 `test_partial_day_is_filled`、`test_overlapping_lower_priority_is_clipped`、`test_keyword_channels`、`test_interleaved_source` 与裁剪后的融合预期，**15/15 通过**。
+- **版本号统一**：代码文件头、运行日志、XML `generator-info-name` 与本文档一致 — `update_epg_only.sh` v8.5.1（国内版）、`clean_epg_only.py` v16.4.6、`epgctl.py` v0.8；同时保留已发布的国内源优先与 `EPG_SOURCE_MODE=github` 回滚开关。
 
 ---
 
