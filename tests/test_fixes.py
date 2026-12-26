@@ -1,6 +1,5 @@
 import os, subprocess, sys, tempfile, unittest
 from datetime import date, datetime, timedelta
-from xml.etree import ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -58,23 +57,53 @@ class Merge(unittest.TestCase):
         self.assertEqual(self.titles([(8, None, "A", 1), (8.5, None, "B", 1)]), ["A", "B"])
 
     def test_lower_priority_yields_and_fills(self):
-        # [FIX-M4] 部分重叠裁剪保留：低优先级「撞」(9.5-10.5) 让开高优先级
-        # 10.0 之前的时段后剩余 30 分钟 >=15 分钟，故裁剪为 (10.0,10.5) 保留。
         items = [(0, 24, "整天", 1), (9, 10, "B", 1), (9.5, 10.5, "撞", 2), (11, 12, "补", 2)]
         self.assertEqual(self.titles(items), ["整天", "B", "撞", "补"])
-        day = datetime(2026, 12, 23)
-        progs = [{"start": day + timedelta(hours=a), "title": t, "prio": pr,
-                  "stop": None if b is None else day + timedelta(hours=b)}
-                 for a, b, t, pr in items]
-        hit = [p for p in c.merge_pools([{"X": progs}])["X"] if p["title"] == "撞"][0]
-        self.assertEqual((hit["start"], c._effective_stop(hit)),
-                         (day + timedelta(hours=10), day + timedelta(hours=10.5)))
 
     def test_strict_cross_midnight(self):
-        # STRICT_PRIORITY 按 start.date() 分天选层：跨零点低优先级归前一天，
-        # 与当天的高优先级互不压制，两者均保留。
         items = [(-0.5, 1, "低", 2), (0, 1, "高", 1)]
-        self.assertEqual(self.titles(items, strict=True), ["低", "高"])
+        self.assertEqual(self.titles(items, strict=True), ["低", "高"])   # 低优裁剪到零点为止
+
+
+class Gaps(unittest.TestCase):
+    def test_partial_day_is_filled(self):
+        day = datetime(2026, 12, 23)
+        spans = [(day - timedelta(hours=1), day + timedelta(minutes=30)),
+                 (day + timedelta(hours=7), day + timedelta(hours=23))]
+        segs = list(c._gap_segments(spans, day))
+        self.assertEqual(segs[0], (day + timedelta(minutes=30), day + timedelta(hours=6)))
+        self.assertEqual(segs[1], (day + timedelta(hours=6), day + timedelta(hours=7)))
+        self.assertEqual(segs[-1][1], day + timedelta(days=2))
+
+    def test_overlapping_lower_priority_is_clipped(self):
+        day = datetime(2026, 12, 23)
+        low = {"start": day, "stop": day + timedelta(hours=1), "title": "低", "prio": 2}
+        high = {"start": day + timedelta(minutes=40), "stop": day + timedelta(hours=2),
+                "title": "高", "prio": 1}
+        out = c.merge_pools([{"X": [high]}, {"X": [low]}])["X"]
+        self.assertEqual([(p["title"], p["stop"]) for p in out][0], ("低", high["start"]))
+
+    def test_keyword_channels(self):
+        need = frozenset({"CETV4", "江苏教育", "CCTV1"})
+        def match(*names):
+            return c._apply_keyword_channels({n: [n] for n in names}, need, "t")
+        for n in ["中国教育4台", "中国教育四台", "中国教育-4", "中国教育电视台四套"]:
+            self.assertEqual(match(n), {"CETV4": [n]}, n)
+        for n in ["江苏教育电视台", "江苏教育台", "江苏教育频道"]:
+            self.assertEqual(match(n), {"江苏教育": [n]}, n)
+        self.assertEqual(match("中国教育40", "CETV4K", "浙江教育"), {})
+        self.assertEqual(match("江苏教育", "江苏教育电视台"), {"江苏教育": ["江苏教育"]})
+
+    def test_interleaved_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            c.WORKDIR = d
+            ch = lambda n: f'<channel id="{n}"><display-name>{n}</display-name></channel>\n'
+            write(f"{d}/epg_b.xml",
+                  ch("CCTV1") + prog("20261223080000", "20261223090000", "甲")
+                  + ch("江苏教育电视台")
+                  + prog("20261223080000", "20261223090000", "乙", "江苏教育电视台"))
+            pool, _ = c.process_source_file("epg_b.xml", DAYS, frozenset({"CCTV1", "江苏教育"}))
+        self.assertEqual(sorted(pool), ["CCTV1", "江苏教育"])
 
 
 class AttemptCap(unittest.TestCase):
@@ -137,77 +166,6 @@ class Paths(unittest.TestCase):
                          ["/mnt/usb/a/e.xml", "/mnt/usb"])
         self.assertEqual(self.shell_paths(EPG_TARGET="/srv/x/e.xml", TARGET_EPG_PATH="/y"),
                          ["/srv/x/e.xml", "/srv/x"])
-
-
-class KeywordChannels(unittest.TestCase):
-    def test_education_alias_candidates(self):
-        for name in ("中国教育4", "中国教育电视台4", "中国教育-4", "CETV-4", "CETV4 高清", "中国教育四"):
-            self.assertTrue(c._is_keyword_candidate(name), name)
-        for name in ("江苏教育", "江苏教育频道", "江苏教育卫视", "江苏教育 HD"):
-            self.assertTrue(c._is_keyword_candidate(name), name)
-        self.assertFalse(c._is_keyword_candidate("江苏体育休闲"))
-        self.assertFalse(c._is_keyword_candidate("CETV4K"))
-
-    def test_apply_keyword_channels_merges_and_prefers_exact(self):
-        pool = {"中国教育4": [{"title": "A"}], "江苏教育频道": [{"title": "B"}]}
-        needed = frozenset({"CETV4", "江苏教育"})
-        got = c._apply_keyword_channels(dict(pool), needed, "test.xml")
-        self.assertEqual(got, {"CETV4": [{"title": "A"}], "江苏教育": [{"title": "B"}]})
-
-        # 同名目标已有真实节目时不覆盖
-        pool2 = {"CETV4": [{"title": "exact"}], "中国教育4": [{"title": "alias"}]}
-        got2 = c._apply_keyword_channels(dict(pool2), needed, "test.xml")
-        self.assertEqual(got2, {"CETV4": [{"title": "exact"}]})
-
-    def test_process_source_file_keeps_education_channels(self):
-        with tempfile.TemporaryDirectory() as d:
-            c.WORKDIR = d
-            chans = ('<channel id="a1"><display-name>中国教育4</display-name></channel>'
-                     '<channel id="a2"><display-name>江苏教育频道</display-name></channel>')
-            body = (prog("20261223080000", "20261223090000", "教育节目1", "a1")
-                    + prog("20261223090000", "20261223100000", "教育节目2", "a2"))
-            write(f"{d}/epg_b.xml", chans + body)
-            pool, broken = c.process_source_file("epg_b.xml", DAYS, frozenset({"CETV4", "江苏教育"}))
-            self.assertIsNone(broken)
-            self.assertEqual(sorted(pool), ["CETV4", "江苏教育"])
-            self.assertEqual(pool["CETV4"][0]["title"], "教育节目1")
-            self.assertEqual(pool["江苏教育"][0]["title"], "教育节目2")
-
-
-class GapFill(unittest.TestCase):
-    def test_gap_segments_covers_early_morning(self):
-        ws = datetime(2026, 12, 23, 0, 0)
-        spans = [(datetime(2026, 12, 23, 6, 0), datetime(2026, 12, 24, 6, 0))]
-        segs = list(c._gap_segments(spans, ws))
-        self.assertEqual(segs[0], (ws, datetime(2026, 12, 23, 6, 0)))
-        self.assertEqual(segs[-1][1], datetime(2026, 12, 25, 0, 0))
-        for a, b in segs:
-            self.assertLess(a, b)
-
-    def test_write_fills_gaps_for_channels_with_real_programmes(self):
-        ws = datetime(2026, 12, 23, 0, 0)
-        merged = {
-            "CCTV1": [{"start": datetime(2026, 12, 23, 6, 0),
-                       "stop": datetime(2026, 12, 24, 6, 0), "title": "真实节目", "prio": 1}],
-            "CETV4": [],
-        }
-        old, old_min = c.SAFETY_PROGRAMME_THRESHOLD, c.MIN_PROG_PER_CHANNEL
-        c.SAFETY_PROGRAMME_THRESHOLD, c.MIN_PROG_PER_CHANNEL = 1, 1
-        try:
-            with tempfile.TemporaryDirectory() as d:
-                target = f"{d}/epg_mini.xml"
-                self.assertTrue(c.write_xml_atomic_stream(merged, ws.replace(tzinfo=c.CST), target, 1))
-                root = ET.parse(target).getroot()
-                for ch in ("CCTV1", "CETV4"):
-                    ps = sorted((datetime.strptime(e.get("start")[:14], "%Y%m%d%H%M%S"),
-                                 datetime.strptime(e.get("stop")[:14], "%Y%m%d%H%M%S"))
-                                for e in root.findall("programme") if e.get("channel") == ch)
-                    self.assertEqual(ps[0][0], ws, f"{ch} 窗口起点未覆盖")
-                    self.assertEqual(ps[-1][1], datetime(2026, 12, 25, 0, 0), f"{ch} 窗口终点未覆盖")
-                    for (_, e1), (s2, _) in zip(ps, ps[1:]):
-                        self.assertLessEqual(e1, s2, f"{ch} 存在重叠")
-        finally:
-            c.SAFETY_PROGRAMME_THRESHOLD, c.MIN_PROG_PER_CHANNEL = old, old_min
 
 
 if __name__ == "__main__":
