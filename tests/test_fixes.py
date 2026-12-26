@@ -58,12 +58,23 @@ class Merge(unittest.TestCase):
         self.assertEqual(self.titles([(8, None, "A", 1), (8.5, None, "B", 1)]), ["A", "B"])
 
     def test_lower_priority_yields_and_fills(self):
+        # [FIX-M4] 部分重叠裁剪保留：低优先级「撞」(9.5-10.5) 让开高优先级
+        # 10.0 之前的时段后剩余 30 分钟 >=15 分钟，故裁剪为 (10.0,10.5) 保留。
         items = [(0, 24, "整天", 1), (9, 10, "B", 1), (9.5, 10.5, "撞", 2), (11, 12, "补", 2)]
-        self.assertEqual(self.titles(items), ["整天", "B", "补"])
+        self.assertEqual(self.titles(items), ["整天", "B", "撞", "补"])
+        day = datetime(2026, 12, 23)
+        progs = [{"start": day + timedelta(hours=a), "title": t, "prio": pr,
+                  "stop": None if b is None else day + timedelta(hours=b)}
+                 for a, b, t, pr in items]
+        hit = [p for p in c.merge_pools([{"X": progs}])["X"] if p["title"] == "撞"][0]
+        self.assertEqual((hit["start"], c._effective_stop(hit)),
+                         (day + timedelta(hours=10), day + timedelta(hours=10.5)))
 
     def test_strict_cross_midnight(self):
+        # STRICT_PRIORITY 按 start.date() 分天选层：跨零点低优先级归前一天，
+        # 与当天的高优先级互不压制，两者均保留。
         items = [(-0.5, 1, "低", 2), (0, 1, "高", 1)]
-        self.assertEqual(self.titles(items, strict=True), ["高"])
+        self.assertEqual(self.titles(items, strict=True), ["低", "高"])
 
 
 class AttemptCap(unittest.TestCase):
