@@ -113,6 +113,12 @@ crontab（每 2 小时）→ epgctl.py doctor（决策 / 心跳 / 余量）
 - 实机连续几天观察发现上游数据更新较迟：原先 `DAILY_DUE_HOUR=9`（部分部署用 `EPG_DUE_HOUR=10`），上午过早判定「今日无产出」并补跑，会把尚未更新的旧数据记为「今日已成功产出」，中午后的真正更新反而不触发。
 - 默认 `DAILY_DUE_HOUR` 由 `9` 调整为 `12`，仍可通过 `EPG_DUE_HOUR` 覆盖；`STALE_GAP_HOURS=36`、`REMAIN_SYNC_HOURS=12` 等其余触发条件不变。
 
+### 2026-12-26 源 C 国内 gzip 地址自动解压（`update_epg_only.sh` v8.5.1 补丁）
+
+- 源 C 的两个国内地址（`gitee.com/taksssss/tv/raw/main/epg/51zmt.xml.gz`、`epg.51zmt.top:8000/e.xml.gz`）实测均返回 gzip 数据（魔数 `1f 8b`），但保存名为不带 `.gz` 的 `epg_c.xml`；`verify_file_validity` 按明文 XML 检查前 500 行，必然拒绝，导致两个国内源实际用不上、只能退回 GitHub raw。
+- `smart_download()` 在 curl 成功后、`verify_file_validity` 之前增加判断：目标文件名非 `*.gz` 且 `gzip -t` 通过时，先 `gzip -dc` 解压覆盖临时文件再校验。
+- 验证：两地址解压后均为 1,092,125 B 明文 XML，前 500 字节含 `<?xml` 与 `<tv`，满足 `_min_size=51200`；模拟 gzip 数据经 `smart_download` 自动解压落盘成功（rc=0），明文 XML 回归通过，修复前直接校验 gzip 文件返回 rc=1。
+
 ---
 
 ## 四、实机部署与排障经历（来自 WorkBuddy 工作日志）
