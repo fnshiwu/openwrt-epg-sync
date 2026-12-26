@@ -1,0 +1,13 @@
+# 运行时产物
+epg_sync.log
+epg_state.json
+*.log
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 临时文件
+*.tmp
+*.swp
+test-results/
