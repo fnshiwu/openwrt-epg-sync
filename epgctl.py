@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-epgctl.py —— EPG 调度控制层 v0.8
+epgctl.py —— EPG 调度控制层 v0.9
 
 变更：
+  v0.9（上游更新延迟适配）
+   16. [D1] DAILY_DUE_HOUR 默认值 9 → 12（仍可用 EPG_DUE_HOUR 覆盖）：
+       实机观察上游数据更新较迟，9~11 点抢先补跑会把尚未更新的旧数据
+       记为"今日已成功产出"，导致中午后的真正更新不再触发；推迟到 12:00。
   v0.8（融合优化 [FIX-M4/M5/M6]，配套 tests/test_fixes.py）
    13. [M4] TARGET 兼容 TARGET_EPG_PATH（优先级 EPG_TARGET > TARGET_EPG_PATH > 默认），
        与 shell 侧路径规则一致。
@@ -101,8 +105,8 @@ REMAIN_ALERT_HOURS = float(os.environ.get("EPG_REMAIN_ALERT", "8"))   # 低于�
 # 阈值须大于同步周期：每日 8:00 成功时，次日 04:00 的 gap 已有 20h，
 # 阈值取 20 会在正常节奏里白白多跑一次；取 36 则只在连续失手一天后才兜底。
 STALE_GAP_HOURS = float(os.environ.get("EPG_STALE_GAP", "36"))   # 距上次成功产出超过此值：补跑
-DAILY_DUE_HOUR = int(os.environ.get("EPG_DUE_HOUR", "9"))        # 过了此钟点今日仍无产出：补跑
-                                                                 # （= 每日定时那次 + 1 小时宽限）
+DAILY_DUE_HOUR = int(os.environ.get("EPG_DUE_HOUR", "12"))       # 过了此钟点今日仍无产出：补跑
+                                                                 # （上游更新较迟，12:00 兜底检查）
 ATTEMPT_MIN_GAP = int(os.environ.get("EPG_ATTEMPT_GAP", "3600"))      # 两次尝试最小间隔（秒）
 MAX_ATTEMPTS_PER_DAY = int(os.environ.get("EPG_MAX_ATTEMPTS", "4"))   # 每日主动尝试上限（防骚扰源）
 SYNC_TIMEOUT_SEC = int(os.environ.get("EPG_SYNC_TIMEOUT", "900"))
