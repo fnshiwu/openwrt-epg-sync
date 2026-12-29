@@ -43,19 +43,49 @@ crontab（每 2 小时）
 
 ---
 
-## 🧱 系统要求 | Requirements
+## 🧱 系统要求与依赖安装 | Requirements
 
 - OpenWrt 19.07 或更高版本（含 ImmortalWrt）
-- `curl` 或 `wget`（带 SSL 支持）
-- `python3`（建议 `python3-3.11` 全套）
-- `bash` / `sh`、`cron`
-- **`coreutils-stat`**（必需）：BusyBox 默认无 `stat`，缺失会导致脚本误报"目标文件未发生变化"
+- **`python3`（必需）**：`clean_epg_only.py` 与 `epgctl.py` 的运行环境，用到 `xml.etree.ElementTree`、`gzip`、`zlib` 等标准库模块
+- **`curl`（必需）**：带 SSL 支持；脚本启动时会做依赖预检
+- `sh`（BusyBox ash 即可）、`cron`：定时任务入口
+- `flock`（可选）：并发保护；缺失时只告警并跳过
+- `coreutils-stat`（推荐）：BusyBox 默认无 `stat`，缺失时脚本自动降级为 `cksum/size` 指纹（只告警不阻断），建议安装以避免误报"目标文件未发生变化"
 - `coreutils-timeout`（可选）：为 Python 解析提供超时保护，避免 cron 下卡死
 
-```bash
-opkg update
-opkg install coreutils-stat coreutils-timeout
+### 一键安装
+
+先确认固件版本与包管理器：
+
+```sh
+grep DISTRIB_RELEASE /etc/openwrt_release
 ```
+
+**OpenWrt / ImmortalWrt 25.12 及以后（`apk`）**
+
+```sh
+apk update
+apk add python3 curl coreutils-stat coreutils-timeout
+```
+
+**OpenWrt / ImmortalWrt 24.10 及更早（`opkg`）**
+
+```sh
+opkg update
+opkg install python3 curl coreutils-stat coreutils-timeout
+```
+
+> `python3` 元包已包含本项目所需的 XML / gzip / zlib 模块；若只装了精简的 `python3-light`，再补装 `python3-xml`。
+
+### 安装自检
+
+```sh
+command -v python3 && python3 --version
+python3 -c "import xml.etree.ElementTree, gzip, zlib; print('python deps OK')"
+sh /root/iptv/update_epg_only.sh
+```
+
+> 若 `python3` 安装在 `/opt/bin`（Entware）等非标准目录，脚本会重置 `PATH` 为系统标准路径。可临时用 `PATH="$PATH:/opt/bin" sh /root/iptv/update_epg_only.sh` 验证，或在 cron 中显式包含该目录。
 
 ---
 
@@ -141,6 +171,9 @@ sh /root/iptv/update_epg_only.sh
 ---
 
 ## 🛠️ 常见问题 | Troubleshooting
+
+### `依赖缺失: python3 不可用，终止`
+设备未安装 `python3`，或它不在脚本的标准 `PATH` 内。按上面「一键安装」补装后运行「安装自检」；若 `python3` 在 `/opt/bin`，参见「安装自检」中的 PATH 提示。
 
 ### `目标文件未发生变化` 但日志显示写入成功
 多半是 BusyBox 缺少 `stat`：脚本两次快照都拿到 `none`，mtime 比较必然落入误报分支。安装 `coreutils-stat` 后重跑即可；EPG 数据本身正常。
