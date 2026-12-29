@@ -49,6 +49,7 @@ crontab（每 2 小时）
 - **`python3`（必需）**：`clean_epg_only.py` 与 `epgctl.py` 的运行环境，用到 `xml.etree.ElementTree`、`gzip`、`zlib` 等标准库模块
 - **`curl`（必需）**：带 SSL 支持；脚本启动时会做依赖预检
 - `sh`（BusyBox ash 即可）、`cron`：定时任务入口
+- `git`（可选）：仅使用 `git clone` 安装方式时需要；精简固件默认不带
 - `flock`（可选）：并发保护；缺失时只告警并跳过
 - `coreutils-stat`（推荐）：BusyBox 默认无 `stat`，缺失时脚本自动降级为 `cksum/size` 指纹（只告警不阻断），建议安装以避免误报"目标文件未发生变化"
 - `coreutils-timeout`（可选）：为 Python 解析提供超时保护，避免 cron 下卡死
@@ -91,7 +92,35 @@ sh /root/iptv/update_epg_only.sh
 
 ## 🚀 安装方法 | Installation
 
-```bash
+精简固件通常没有 `git`，直接用 `curl` 下载 4 个运行文件即可（无需安装 `git`）：
+
+**Gitee 国内版（国内网络推荐）**
+
+```sh
+mkdir -p /root/iptv
+BASE="https://gitee.com/fnshiwu/openwrt-epg-sync/raw/main"
+for f in epgctl.py update_epg_only.sh clean_epg_only.py channels.json; do
+  curl -fsSL "$BASE/$f" -o "/root/iptv/$f" || exit 1
+done
+chmod +x /root/iptv/*.py /root/iptv/*.sh
+```
+
+**GitHub 国际版**
+
+```sh
+mkdir -p /root/iptv
+BASE="https://raw.githubusercontent.com/fnshiwu/openwrt-epg-sync/main"
+for f in epgctl.py update_epg_only.sh clean_epg_only.py channels.json; do
+  curl -fsSL "$BASE/$f" -o "/root/iptv/$f" || exit 1
+done
+chmod +x /root/iptv/*.py /root/iptv/*.sh
+```
+
+> 两版代码逻辑一致，仅默认数据源不同；若国内网络无法直连 GitHub raw，请改用 Gitee 国内版命令。
+
+**可选：已安装 `git` 时也可克隆安装**
+
+```sh
 cd /tmp
 git clone https://github.com/fnshiwu/openwrt-epg-sync.git
 mkdir -p /root/iptv
@@ -171,6 +200,9 @@ sh /root/iptv/update_epg_only.sh
 ---
 
 ## 🛠️ 常见问题 | Troubleshooting
+
+### `-ash: git: not found`（或后续 `cp: can't stat`）
+精简固件未安装 `git`，克隆失败后 `cp` / `chmod` 会连带报错。直接按上面「安装方法」的 `curl` 方式下载 4 个文件即可，无需 `git`；若确实要用 `git clone`，先执行 `apk add git`（25.12+）或 `opkg install git`（24.10 及更早）。
 
 ### `依赖缺失: python3 不可用，终止`
 设备未安装 `python3`，或它不在脚本的标准 `PATH` 内。按上面「一键安装」补装后运行「安装自检」；若 `python3` 在 `/opt/bin`，参见「安装自检」中的 PATH 提示。
