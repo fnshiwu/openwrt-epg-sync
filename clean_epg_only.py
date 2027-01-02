@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.5.0 (精简优化版)
+EPG 多源融合净化器 - OpenWrt 无人值守推荐版 v16.4.8 (稳定性修复版)
 =================================================================================
 设计原则（面向无人值守平稳运行，历次修复均逐条遵守）：
   1. 只增不减 —— 不新增剔除规则、不提高既有熔断门槛，
@@ -49,6 +49,9 @@ TARGET_EPG_PATH = os.environ.get("TARGET_EPG_PATH", "/mnt/sda1/epg_mini.xml")
 FILE_A = "epg_src_a.xml.gz"
 FILE_C = "epg_c.xml"                      # [FIX-P2-18] 原为 main() 内硬编码字面量
 BASE_SOURCE = "epg_b.xml"
+FILE_D = "epg_d.xml"
+# 优先级（数字越小越优先）：fanmingming > CCSH > 51zmt > 112114
+SOURCE_PRIORITY = {BASE_SOURCE: 1, FILE_D: 2, FILE_C: 3, FILE_A: 4}
 
 # [FIX-P2-12] 字节数上限（防 gzip 炸弹）。同时用于源原始体积与解压后体积，
 # 超限仅截断并告警，不中断。
@@ -67,8 +70,26 @@ COVERAGE_FATAL_RATIO = 0.15               # 覆盖率低于此值：判定源已
 
 # [FIX-N1] 窗口内未覆盖时段的兜底占位：按 6 小时网格切段（0/6/12/18 点）
 PLACEHOLDER_DAYS = 2
-# 占位标题：epgctl.py 据此把占位从余量里排除（tests 校验两边一致）
-PLACEHOLDER_TITLE = "精彩节目"
+
+# 注：频道配置路径在运行期动态推导（见 load_config），此处不再保留模块级常量。
+DEFAULT_CHANNELS = {
+    "needed": [
+        "CCTV1", "CCTV2", "CCTV3", "CCTV4", "CCTV5", "CCTV5+", "CCTV6", "CCTV7", "CCTV8",
+        "CCTV9", "CCTV10", "CCTV11", "CCTV12", "CCTV13", "CCTV14", "CCTV15", "CCTV16", "CCTV17",
+        "CCTV 4K",
+        "CETV1", "CETV2", "CETV4", "CGTN", "CGTN俄语", "CGTN法语", "CGTN西班牙语",
+        "江苏卫视", "江苏城市", "江苏影视", "江苏新闻", "江苏综艺", "江苏体育休闲", "江苏国际", "江苏教育",
+        "盐城1套", "盐城2套",
+        "安徽卫视", "北京卫视", "兵团卫视", "重庆卫视", "东方卫视", "东南卫视", "甘肃卫视", "广东卫视",
+        "广西卫视", "贵州卫视", "海南卫视", "河北卫视", "黑龙江卫视", "河南卫视", "湖北卫视", "湖南卫视",
+        "江西卫视", "吉林卫视", "辽宁卫视", "内蒙古卫视", "宁夏卫视", "青海卫视", "三沙卫视", "陕西卫视",
+        "山东卫视", "山西卫视", "深圳卫视", "四川卫视", "天津卫视", "厦门卫视", "新疆卫视", "西藏卫视",
+        "云南卫视", "浙江卫视", "山东教育卫视",
+        "优漫卡通", "卡酷少儿", "金鹰卡通", "金鹰纪实",
+        "财富天下", "东方财经", "中国天气", "书画频道", "快乐垂钓", "文物宝库", "梨园", "武术世界",
+        "法治天地", "生活时尚", "都市剧场"
+    ]
+}
 
 # ---------------------------------------------------------------------
 # [FIX-P1-5] 标题清洗：全部改为"尾部锚定"或"带位置约束"，不再无差别删除
@@ -185,27 +206,35 @@ def log(msg: str) -> None:
 
 
 def load_config():
-    """读取频道名单。channels.json 是唯一数据源：PERSIST_DIR 优先，其次脚本同目录。
-
-    两处都没有可用名单时返回 None，由 main() 中止并保留上一版 EPG。
-    """
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates = [os.path.join(d, "channels.json") for d in (PERSIST_DIR, here)]
-    for channels_file in dict.fromkeys(candidates):
-        if not os.path.exists(channels_file):
-            continue
+    """[FIX-P2-19] 增加类型校验：配置结构非法时回退默认值，避免静默出错。"""
+    # 浅拷贝即可：元素是不可变字符串，无需 deepcopy
+    config = {"channels": {"needed": list(DEFAULT_CHANNELS["needed"])}}
+    # 运行期动态推导路径，避免沿用导入时固化的常量
+    channels_file = os.path.join(PERSIST_DIR, "channels.json")
+    if os.path.exists(channels_file):
         try:
             with open(channels_file, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                log("[WARN] 频道配置文件结构非法(应为 JSON 对象)，使用默认配置")
+            else:
+                val = loaded.get("needed")
+                if isinstance(val, list) and val and all(isinstance(x, str) for x in val):
+                    config["channels"]["needed"] = val
+                elif "needed" in loaded:
+                    log("[WARN] 配置项 [needed] 类型非法(应为非空字符串列表)，忽略并使用默认值")
+            log("[INFO] 已加载外部频道配置")
         except Exception as e:
-            log(f"[WARN] 加载配置失败 {channels_file}: {e}")
-            continue
-        val = loaded.get("needed") if isinstance(loaded, dict) else None
-        if isinstance(val, list) and val and all(isinstance(x, str) for x in val):
-            log(f"[INFO] 已加载频道配置: {channels_file}")
-            return {"channels": {"needed": val}}
-        log(f"[WARN] {channels_file}: [needed] 必须是非空字符串列表")
-    return None
+            log(f"[WARN] 加载配置失败: {e}，使用默认配置")
+    else:
+        try:
+            os.makedirs(os.path.dirname(channels_file) or ".", exist_ok=True)
+            with open(channels_file, "w", encoding="utf-8") as f:
+                json.dump(DEFAULT_CHANNELS, f, ensure_ascii=False, indent=2)
+            log(f"[INFO] 已创建默认配置: {channels_file}")
+        except Exception as e:
+            log(f"[WARN] 创建默认配置失败: {e}")
+    return config
 
 
 # [FIX-N2] 只有这三个频道按"包含关键词"匹配（应对上游改名），其他频道仍要求名称一致
@@ -587,7 +616,7 @@ def process_source_file(filename: str, valid_dates: frozenset, needed_ch: frozen
                                 title = re.sub(r'[\(（]+$', '', title).strip()
 
                         if title and title not in GARBAGE_TITLES and not GARBAGE_KWS.search(title):
-                            prio = 1 if is_b else (2 if is_a else 3)
+                            prio = SOURCE_PRIORITY.get(filename, 4)
                             pool.setdefault(clean_id, []).append({
                                 "start": dt_start,
                                 "stop": dt_stop,
@@ -771,7 +800,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
         with open(tmp_path, 'w', encoding='utf-8', buffering=8192) as f:
             f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-            f.write('<tv generator-info-name="EPG-Combiner v16.5.0" source-info-name="Multi-Source Fusion">\n')
+            f.write('<tv generator-info-name="EPG-Combiner v16.4.8" source-info-name="Multi-Source Fusion">\n')
 
             for ch_id in sorted_ch:
                 safe_ch = safe_names[ch_id]
@@ -818,7 +847,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
                 # [FIX-N1] 今天与明天的时间轴上，没有真实节目的时段一律补占位
                 for seg_start, seg_stop in _gap_segments(spans, window_start):
-                    _write_programme(f, safe_ch, seg_start, seg_stop, PLACEHOLDER_TITLE)
+                    _write_programme(f, safe_ch, seg_start, seg_stop, "精彩节目")
                     filler_count += 1
 
             f.write('</tv>\n')
@@ -844,7 +873,7 @@ def write_xml_atomic_stream(merged: dict, now_dt: datetime, target_path: str, ne
 
 def main():
     start_time = time.time()
-    log("EPG 净化与融合引擎启动 (v16.5.0 精简优化版)")
+    log("EPG 净化与融合引擎启动 (v16.4.8 稳定性修复版)")
 
     now_dt = datetime.now()
     if now_dt.year < 2020 or now_dt.year > 2099:
@@ -866,9 +895,6 @@ def main():
             f"建议将系统时区设为 Asia/Shanghai（+0800）以免排障时混淆。")
 
     config = load_config()
-    if config is None:
-        log("[ALERT] 没有可用的 channels.json，本次不更新 EPG，已保留上一版本。请重新下载 channels.json。")
-        return 1
     needed_channels = config["channels"]["needed"]
 
     # [FIX-C1] 节目时间一律归一化到 +0800，日期窗口必须用同一把尺子量。
@@ -886,7 +912,7 @@ def main():
     needed_ch = frozenset(needed_channels)
     pools = []
     truncated = []                         # [FIX-A2] 本次运行中解析中断的源
-    for src in (BASE_SOURCE, FILE_C, FILE_A):
+    for src in SOURCE_PRIORITY:
         pool, broken = process_source_file(src, valid_dates, needed_ch)
         if pool:
             pools.append(pool)
@@ -905,7 +931,14 @@ def main():
     # [FIX-C4] 按 needed_channels 的原始顺序遍历：此前直接遍历 frozenset，
     # 集合迭代序随进程 hash 随机化，同一份配置每次运行打印的顺序都不一样，
     # 不利于逐日比对日志定位"哪个频道新掉了"。
-    missing_channels = [ch for ch in dict.fromkeys(needed_channels) if not merged.get(ch)]
+    seen_missing = set()
+    missing_channels = []
+    for ch in needed_channels:
+        if ch in seen_missing:
+            continue
+        seen_missing.add(ch)
+        if not merged.get(ch):
+            missing_channels.append(ch)
     for ch in missing_channels:
         merged[ch] = []
 
