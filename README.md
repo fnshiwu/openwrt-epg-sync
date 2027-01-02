@@ -7,7 +7,7 @@
 [![Platform](https://img.shields.io/badge/platform-OpenWrt-blue.svg?style=flat-square)](https://openwrt.org/)
 [![Repo](https://img.shields.io/badge/repo-GitHub-blue.svg?style=flat-square)](https://github.com/fnshiwu/openwrt-epg-sync)
 
-> 🌐 **国际版**：默认数据源为 112114 EPG、fanmingming/live（GitHub raw）与 51zmt（国内）。国内网络请用 [Gitee 国内版](https://gitee.com/fnshiwu/openwrt-epg-sync)。
+> 🌐 **国际版**：默认数据源为 112114 EPG、fanmingming/live（GitHub raw）、51zmt 与 CCSH/IPTV（D 槽，最低优先级补空）。国内网络请用 [Gitee 国内版](https://gitee.com/fnshiwu/openwrt-epg-sync)。
 
 ---
 
@@ -20,14 +20,14 @@
 ```
 crontab（每 2 小时）
     └─ epgctl.py doctor          ← 控制层：观测产出、维护状态、按需决策
-         └─ update_epg_only.sh   ← 调度层：下载 3 个数据源、磁盘/依赖预检、超时看门狗
+         └─ update_epg_only.sh   ← 调度层：下载 4 个数据源、磁盘/依赖预检、超时看门狗
               └─ clean_epg_only.py ← 业务层：多源融合净化、熔断、原子写入
                    └─ /mnt/sda1/epg_mini.xml  +  SIGHUP rtp2httpd
 ```
 
 > 控制层只做决策，不接管发布流程；即使 `epgctl.py` 出错，原有下载/融合流程仍可独立工作。
 
-版本：`epgctl.py` v0.9 · `update_epg_only.sh` v8.6.1（GitHub 国际版） · `clean_epg_only.py` v16.5.0
+版本：`epgctl.py` v0.9 · `update_epg_only.sh` v8.7.0（GitHub 国际版） · `clean_epg_only.py` v16.4.8
 完整演进见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
@@ -192,7 +192,7 @@ sh /root/iptv/update_epg_only.sh
 | `EPG_LOG_STDERR` | `auto` | stderr 归档策略：`auto` / `0` / `1` |
 | `LOG_KEEP_LINES` | `2000` | 日志保留行数 |
 | `MIN_OUTPUT_BYTES` | `10240` | 输出体积下限（低于只告警，不阻断） |
-| `EPG_SRC_A` / `EPG_SRC_B` / `EPG_SRC_C` | 见脚本 | 整串覆盖对应数据源；空格分隔多个 URL 按顺序尝试；设为空串则不下载该源（日志记一条失败） |
+| `EPG_SRC_A` / `EPG_SRC_B` / `EPG_SRC_C` / `EPG_SRC_D` | 见脚本 | 整串覆盖对应数据源；空格分隔多个 URL 按顺序尝试；设为空串则不下载该源（日志记一条失败） |
 | `EPG_TARGET` / `TARGET_EPG_PATH` | 见脚本 | 输出文件路径，前者优先；两边脚本与控制层一致 |
 | `EPG_MOUNT` | 自动推导 | 指定必须已挂载的目录（默认从 `EPG_TARGET` 推导） |
 | `EPG_DUE_HOUR` | `12` | 过了此钟点当日仍无成功产出则补跑（上游更新较迟，默认 12:00；需改时设小时数，如 `10`） |
@@ -239,6 +239,7 @@ nft insert rule inet fw4 input ip saddr <Docker网段> ip daddr <路由器IP> tc
 - [112114 EPG](https://epg.112114.xyz/)
 - [fanmingming/live](https://github.com/fanmingming/live)
 - [taksssss/tv](https://gitee.com/taksssss/tv)（51zmt 节目单）
+- [CCSH/IPTV](https://github.com/CCSH/IPTV)
 
 > ⚠️ **免责声明**：请用户遵守所在国家/地区的法律法规及数据源使用条款。本项目对滥用第三方接口导致的 IP 封禁或版权纠纷不承担责任。
 
