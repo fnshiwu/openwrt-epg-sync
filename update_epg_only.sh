@@ -65,7 +65,7 @@ EPG_LOG_STDERR="${EPG_LOG_STDERR:-auto}"
 
 # ---------------- EPG 数据源（可用同名环境变量覆盖，设为空串则该源无地址）----------------
 # 空格分隔的多个 URL 按顺序尝试，任一成功即停。
-EPG_SRC_A="${EPG_SRC_A-https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml.gz}"
+EPG_SRC_A="${EPG_SRC_A-http://epg.112114.xyz/pp.xml.gz}"
 EPG_SRC_B="${EPG_SRC_B-https://raw.githubusercontent.com/fanmingming/live/main/e.xml}"
 EPG_SRC_C="${EPG_SRC_C-http://epg.51zmt.top:8000/e.xml.gz https://gitee.com/taksssss/tv/raw/main/epg/51zmt.xml.gz}"
 
