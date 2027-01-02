@@ -27,7 +27,7 @@ crontab（每 2 小时）
 
 > 控制层只做决策，不接管发布流程；即使 `epgctl.py` 出错，原有下载/融合流程仍可独立工作。
 
-版本：`epgctl.py` v0.9 · `update_epg_only.sh` v8.6.0（GitHub 国际版） · `clean_epg_only.py` v16.4.8
+版本：`epgctl.py` v0.9 · `update_epg_only.sh` v8.6.1（GitHub 国际版） · `clean_epg_only.py` v16.5.0
 完整演进见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
