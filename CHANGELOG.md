@@ -1,6 +1,14 @@
 # 更新经历 / Changelog
 
-## 发布版（update_epg_only.sh v8.6.1 / clean_epg_only.py v16.5.0 / epgctl.py v0.9）
+## 发布版（update_epg_only.sh v8.7.0 / clean_epg_only.py v16.4.8 / epgctl.py v0.9）
+
+### 2027-01-02 第四源 D 槽（GitHub 国际版，v8.7.0 / v16.4.8）
+
+- **`update_epg_only.sh` v8.6.1 → v8.7.0**：新增第四源 `EPG_SRC_D`（默认 `https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml.gz` → `epg_d.xml`），并入 `SRC_FILES` 与下载/校验循环；A/B/C 不变（112114 / fanmingming / 51zmt）。
+- **`clean_epg_only.py` v16.4.8（含 D 槽）**：新增 `FILE_D` 与 `SOURCE_PRIORITY = {BASE_SOURCE: 1, FILE_D: 2, FILE_C: 3, FILE_A: 4}`，按 B > D > C > A 优先级融合（数字越小越优先，低优先级填补空隙）。此版基于 v16.4.8 底稿，未包含 v16.5.0 的 `channels.json` 唯一来源与 `PLACEHOLDER_TITLE` 常量收敛。
+- **测试适配**：`tests/test_contract.py` 与 `tests/test_sources.py` 同步覆盖四源命名、`SOURCE_PRIORITY` 与默认源断言，全部 **25/25 通过**。
+
+## 上一发布版（update_epg_only.sh v8.6.1 / clean_epg_only.py v16.5.0 / epgctl.py v0.9）
 
 ### 2027-01-02 冗余清理与契约校验（v8.6.1 / v16.5.0）
 
