@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================
-# 多源 EPG 安全下载与调度脚本 (OpenWrt 极简生产版 v8.6.0 · GitHub 国际版)
+# 多源 EPG 安全下载与调度脚本 (OpenWrt 极简生产版 v8.6.1 · GitHub 国际版)
 # ------------------------------------------------------------
 # 设计原则（保证无人值守平稳运行）：
 #   1. 只增不减 —— 不新增会让"原本成功的任务"变成失败的判定门槛
@@ -37,6 +37,8 @@ PYTHON_SCRIPT="$PERSIST_DIR/clean_epg_only.py"
 SRC_A="epg_src_a.xml.gz"
 SRC_B="epg_b.xml"
 SRC_C="epg_c.xml"
+# 与 clean_epg_only.py 的 FILE_A / BASE_SOURCE / FILE_C 一致（tests 校验）
+SRC_FILES="$SRC_A $SRC_B $SRC_C"
 
 MAX_LOG_SIZE_BYTES=5242880
 PYTHON_TIMEOUT_SEC=300
@@ -450,7 +452,7 @@ main() {
 
     cleanup_workdir
     log "--------------------------------------------------"
-    log "📥 开始多源 EPG 同步流 (v8.6.0 GitHub 国际版)..."
+    log "📥 开始多源 EPG 同步流 (v8.6.1 GitHub 国际版)..."
     log "--------------------------------------------------"
 
     # 注意每处结尾的 200>&- ：flock 锁绑定的是"打开文件描述"而非进程，
@@ -458,12 +460,13 @@ main() {
     # curl 的孙进程等），即使主脚本早已退出锁也不会释放 —— 之后每次运行都会命中
     # "已有任务在运行"而静默退出，表现为 EPG 从此不再更新（已实测复现）。
     # 锁的目的是防主脚本并发，后台任务无需持锁，故一律关闭。
-    smart_download "$EPG_SRC_A" "$SRC_A" 10240 200>&- &
-    CHILD_PIDS="$CHILD_PIDS $!"
-    smart_download "$EPG_SRC_B" "$SRC_B" 51200 200>&- &
-    CHILD_PIDS="$CHILD_PIDS $!"
-    smart_download "$EPG_SRC_C" "$SRC_C" 51200 200>&- &
-    CHILD_PIDS="$CHILD_PIDS $!"
+    for _spec in "A $SRC_A 10240" "B $SRC_B 51200" "C $SRC_C 51200"; do
+        # shellcheck disable=SC2086
+        set -- $_spec              # 源代号 文件名 最小字节数
+        eval "_urls=\$EPG_SRC_$1"   # URL 列表含空格，单独取
+        smart_download "$_urls" "$2" "$3" 200>&- &
+        CHILD_PIDS="$CHILD_PIDS $!"
+    done
 
     _download_pids="$CHILD_PIDS"
 
@@ -498,7 +501,7 @@ main() {
     # 既不打误导性告警，也不去 /proc 扫描杀进程（避免误伤同时运行的其他 curl）。
     if [ -f "${WORKDIR}/.wd_fired" ]; then
         _miss=0
-        for _f in "$SRC_A" "$SRC_B" "$SRC_C"; do
+        for _f in $SRC_FILES; do
             [ -f "${WORKDIR}/${_f}" ] || _miss=1
         done
         if [ "$_miss" -eq 1 ]; then
@@ -513,7 +516,7 @@ main() {
     log "🔎 开始盘点各下载源获取状态..."
 
     _download_ok=0
-    for _f in "$SRC_A" "$SRC_B" "$SRC_C"; do
+    for _f in $SRC_FILES; do
         if [ -f "${WORKDIR}/${_f}" ]; then
             log "✅ ${_f} 获取成功"
             _download_ok=$((_download_ok + 1))
