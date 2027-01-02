@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================
-# 多源 EPG 安全下载与调度脚本 (OpenWrt 极简生产版 v8.6.1 · GitHub 国际版)
+# 多源 EPG 安全下载与调度脚本 (OpenWrt 极简生产版 v8.7.0 · GitHub 国际版)
 # ------------------------------------------------------------
 # 设计原则（保证无人值守平稳运行）：
 #   1. 只增不减 —— 不新增会让"原本成功的任务"变成失败的判定门槛
@@ -8,7 +8,7 @@
 #   3. 可观测优先 —— 新增告警只写日志，不改变既有成功路径的控制流
 #
 # 关键开关：
-#   EPG_SRC_A/B/C              覆盖对应数据源（空格分隔多个 URL）
+#   EPG_SRC_A/B/C/D             覆盖对应数据源（空格分隔多个 URL）
 #   EPG_STRICT_PRIORITY=1      恢复 v16.2.5 的"按天全有或全无"选源行为
 #
 # 完整版本沿革见 CHANGELOG.md。
@@ -37,8 +37,9 @@ PYTHON_SCRIPT="$PERSIST_DIR/clean_epg_only.py"
 SRC_A="epg_src_a.xml.gz"
 SRC_B="epg_b.xml"
 SRC_C="epg_c.xml"
-# 与 clean_epg_only.py 的 FILE_A / BASE_SOURCE / FILE_C 一致（tests 校验）
-SRC_FILES="$SRC_A $SRC_B $SRC_C"
+SRC_D="epg_d.xml"
+# 与 clean_epg_only.py 的 FILE_A / BASE_SOURCE / FILE_C / FILE_D 一致（tests 校验）
+SRC_FILES="$SRC_A $SRC_B $SRC_C $SRC_D"
 
 MAX_LOG_SIZE_BYTES=5242880
 PYTHON_TIMEOUT_SEC=300
@@ -68,6 +69,7 @@ EPG_LOG_STDERR="${EPG_LOG_STDERR:-auto}"
 EPG_SRC_A="${EPG_SRC_A-http://epg.112114.xyz/pp.xml.gz}"
 EPG_SRC_B="${EPG_SRC_B-https://raw.githubusercontent.com/fanmingming/live/main/e.xml}"
 EPG_SRC_C="${EPG_SRC_C-http://epg.51zmt.top:8000/e.xml.gz https://gitee.com/taksssss/tv/raw/main/epg/51zmt.xml.gz}"
+EPG_SRC_D="${EPG_SRC_D-https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml.gz}"
 
 CHILD_PIDS=""
 TIMEOUT_WATCHER_PID=""
@@ -452,7 +454,7 @@ main() {
 
     cleanup_workdir
     log "--------------------------------------------------"
-    log "📥 开始多源 EPG 同步流 (v8.6.1 GitHub 国际版)..."
+    log "📥 开始多源 EPG 同步流 (v8.7.0 GitHub 国际版)..."
     log "--------------------------------------------------"
 
     # 注意每处结尾的 200>&- ：flock 锁绑定的是"打开文件描述"而非进程，
@@ -460,7 +462,7 @@ main() {
     # curl 的孙进程等），即使主脚本早已退出锁也不会释放 —— 之后每次运行都会命中
     # "已有任务在运行"而静默退出，表现为 EPG 从此不再更新（已实测复现）。
     # 锁的目的是防主脚本并发，后台任务无需持锁，故一律关闭。
-    for _spec in "A $SRC_A 10240" "B $SRC_B 51200" "C $SRC_C 51200"; do
+    for _spec in "A $SRC_A 10240" "B $SRC_B 51200" "C $SRC_C 51200" "D $SRC_D 51200"; do
         # shellcheck disable=SC2086
         set -- $_spec              # 源代号 文件名 最小字节数
         eval "_urls=\$EPG_SRC_$1"   # URL 列表含空格，单独取
