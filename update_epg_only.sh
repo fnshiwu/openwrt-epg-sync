@@ -43,7 +43,7 @@ SRC_FILES="$SRC_A $SRC_B $SRC_C $SRC_D"
 
 MAX_LOG_SIZE_BYTES=5242880
 PYTHON_TIMEOUT_SEC=300
-DOWNLOAD_TIMEOUT_SEC=300
+DOWNLOAD_TIMEOUT_SEC=400
 
 # ---------------- 可调开关（全部可经环境变量覆盖，默认值即"平稳行为"）----------------
 # [FIX-P2-4] 日志轮转保留行数（原硬编码 500，回溯能力不足）
