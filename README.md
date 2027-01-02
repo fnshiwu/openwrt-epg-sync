@@ -7,7 +7,7 @@
 [![Platform](https://img.shields.io/badge/platform-OpenWrt-blue.svg?style=flat-square)](https://openwrt.org/)
 [![Repo](https://img.shields.io/badge/repo-GitHub-blue.svg?style=flat-square)](https://github.com/fnshiwu/openwrt-epg-sync)
 
-> 🌐 **国际版**：默认数据源为 CCSH/IPTV、fanmingming/live（GitHub raw）与 51zmt（国内）。国内网络请用 [Gitee 国内版](https://gitee.com/fnshiwu/openwrt-epg-sync)。
+> 🌐 **国际版**：默认数据源为 112114 EPG、fanmingming/live（GitHub raw）与 51zmt（国内）。国内网络请用 [Gitee 国内版](https://gitee.com/fnshiwu/openwrt-epg-sync)。
 
 ---
 
@@ -236,7 +236,7 @@ nft insert rule inet fw4 input ip saddr <Docker网段> ip daddr <路由器IP> tc
 
 感谢以下 EPG 数据源提供者：
 
-- [CCSH/IPTV](https://github.com/CCSH/IPTV)
+- [112114 EPG](https://epg.112114.xyz/)
 - [fanmingming/live](https://github.com/fanmingming/live)
 - [taksssss/tv](https://gitee.com/taksssss/tv)（51zmt 节目单）
 
